@@ -14,6 +14,7 @@ import { money } from '../services/money.js'
 import { normalizeMobileConfig } from '../services/mobileConfig.js'
 import { sellableStock } from '../services/inventory.js'
 import { findMedicineAlternatives } from '../services/medicineAlternatives.js'
+import { lookupProductByCode } from '../services/masterData.js'
 import { recognizeImageText } from '../services/scanOcr.js'
 
 export const catalogRouter = Router()
@@ -157,6 +158,7 @@ catalogRouter.get('/stores', optionalAuth, async (req, res, next) => {
 catalogRouter.get('/categories', async (req, res, next) => {
   try {
     const storeId = String(req.query.storeId ?? '').trim()
+    const master = await prisma.category.findMany({ orderBy: { name: 'asc' } })
 
     const products = await prisma.product.findMany({
       where: {
@@ -173,7 +175,7 @@ catalogRouter.get('/categories', async (req, res, next) => {
       orderBy: { category: 'asc' },
     })
 
-    const categories = new Set<string>()
+    const categories = new Set<string>(master.map((row) => row.name))
 
     for (const product of products) {
       if (!product.category.trim()) continue
@@ -187,6 +189,58 @@ catalogRouter.get('/categories', async (req, res, next) => {
 
     res.json({
       categories: [...categories].sort((a, b) => a.localeCompare(b)),
+      items: master,
+    })
+  } catch (error) {
+    next(error)
+  }
+})
+
+catalogRouter.get('/companies', async (req, res, next) => {
+  try {
+    const storeId = String(req.query.storeId ?? '').trim()
+    const master = await prisma.company.findMany({ orderBy: { name: 'asc' } })
+    if (master.length) {
+      return res.json({ companies: master.map((row) => row.name), items: master })
+    }
+    const brands = await prisma.product.findMany({
+      where: {
+        held: false,
+        onlineSale: true,
+        published: true,
+        brand: { not: '' },
+        ...(storeId ? { storeId } : {}),
+      },
+      select: { brand: true },
+      distinct: ['brand'],
+      orderBy: { brand: 'asc' },
+    })
+    const names = brands.map((row) => row.brand).filter(Boolean)
+    res.json({
+      companies: names,
+      items: names.map((name) => ({ id: name, name, code: '' })),
+    })
+  } catch (error) {
+    next(error)
+  }
+})
+
+/** Resolve a product by barcode, QR payload, or SKU. */
+catalogRouter.get('/lookup', async (req, res, next) => {
+  try {
+    const code = String(req.query.code ?? '').trim()
+    const storeId = String(req.query.storeId ?? '').trim() || undefined
+    const product = await lookupProductByCode({ code, storeId })
+    if (!product) {
+      throw new HttpError(404, 'No medicine matched this barcode, QR code, or SKU')
+    }
+    const availableStock = await sellableStock(product.id)
+    res.json({
+      product: {
+        ...mapCatalogProduct({ ...product, stock: availableStock }),
+        stock: availableStock,
+        inStock: product.published && availableStock > 0 && !isExpired(product.expiry),
+      },
     })
   } catch (error) {
     next(error)
@@ -285,6 +339,8 @@ catalogRouter.get('/products', async (req, res, next) => {
     const q = String(req.query.q ?? '').trim()
     const storeId = String(req.query.storeId ?? '').trim()
     const category = String(req.query.category ?? '').trim()
+    const brand = String(req.query.brand ?? req.query.company ?? '').trim()
+    const companyId = String(req.query.companyId ?? '').trim()
     const strength = String(req.query.strength ?? '').trim()
     const inStockRaw = String(req.query.inStock ?? '').trim().toLowerCase()
 
@@ -300,7 +356,9 @@ catalogRouter.get('/products', async (req, res, next) => {
         onlineSale: true,
         published: true,
         ...(storeId ? { storeId } : {}),
-        ...(category ? { category } : {}),
+        ...(category ? { category: { equals: category, mode: 'insensitive' } } : {}),
+        ...(brand ? { brand: { equals: brand, mode: 'insensitive' } } : {}),
+        ...(companyId ? { companyId } : {}),
         ...(strength
           ? { strength: { equals: strength, mode: 'insensitive' } }
           : {}),
@@ -313,11 +371,12 @@ catalogRouter.get('/products', async (req, res, next) => {
                 { strength: { contains: q, mode: 'insensitive' } },
                 { category: { contains: q, mode: 'insensitive' } },
                 { sku: { contains: q, mode: 'insensitive' } },
+                { barcode: { contains: q, mode: 'insensitive' } },
               ],
             }
           : {}),
       },
-      include: { store: true },
+      include: { store: true, company: true, categoryRef: true },
       orderBy: { name: 'asc' },
     })
 

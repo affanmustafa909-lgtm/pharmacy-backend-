@@ -3,6 +3,7 @@ import { isExpired, parseExpiry } from '../lib/expiry.js'
 import { prisma } from '../lib/prisma.js'
 import { accessibleStoreIds, loadStoreAccess } from './permissions.js'
 import { staffThreadWhere } from './pharmacistChat.js'
+import { ensureInventoryNotices } from './inventoryAlerts.js'
 import { normalizeMobileConfig } from './mobileConfig.js'
 import { money } from './money.js'
 import { DEFAULT_MAX_DELIVERY_DISTANCE_KM, resolveStoreCity } from '../domain/deliveryArea.js'
@@ -61,6 +62,15 @@ export async function buildSnapshot(actor: AuthUser) {
   const storeFilter = allowedIds ? { storeId: { in: allowedIds.length ? allowedIds : ['__none__'] } } : {}
   const primaryAccess = access[0]
   const threadWhere = await staffThreadWhere(actor)
+  await ensureInventoryNotices(allowedIds)
+  const noticeWhere = allowedIds
+    ? {
+        OR: [
+          { storeId: { in: allowedIds.length ? allowedIds : ['__none__'] } },
+          { storeId: null },
+        ],
+      }
+    : {}
   const [stores, products, orders, prescriptions, customers, reminders, campaigns, history, threads, notices, payouts, setting, promos, batches] =
     await Promise.all([
       prisma.store.findMany({
@@ -71,7 +81,12 @@ export async function buildSnapshot(actor: AuthUser) {
         },
         orderBy: { name: 'asc' },
       }),
-      prisma.product.findMany({ where: storeFilter, include: { store: true }, orderBy: { name: 'asc' }, take: 200 }),
+      prisma.product.findMany({
+        where: storeFilter,
+        include: { store: true, company: true, categoryRef: true },
+        orderBy: { name: 'asc' },
+        take: 200,
+      }),
       prisma.order.findMany({
         where: storeFilter,
         include: {
@@ -102,7 +117,7 @@ export async function buildSnapshot(actor: AuthUser) {
         where: threadWhere,
         include: { customer: true, store: true, messages: { orderBy: { createdAt: 'asc' } } },
       }),
-      prisma.notice.findMany({ orderBy: { createdAt: 'desc' }, take: 20 }),
+      prisma.notice.findMany({ where: noticeWhere, orderBy: { createdAt: 'desc' }, take: 40 }),
       prisma.payout.findMany({ orderBy: { createdAt: 'desc' }, take: 20 }),
       prisma.setting.findUnique({ where: { id: 'default' } }),
       prisma.promoCode.findMany({ orderBy: { code: 'asc' } }),
@@ -322,9 +337,13 @@ export async function buildSnapshot(actor: AuthUser) {
       storeName: product.store.name,
       name: product.name,
       brand: product.brand,
+      companyId: product.companyId,
+      companyName: product.company?.name || product.brand,
+      categoryId: product.categoryId,
       genericName: product.genericName,
       strength: product.strength,
       category: product.category,
+      barcode: product.barcode || '',
       price: money(product.price),
       unitLabel: product.unitLabel,
       sku: product.sku,
@@ -472,6 +491,8 @@ export async function buildSnapshot(actor: AuthUser) {
       at: notice.at,
       read: notice.read,
       page: notice.page,
+      storeId: notice.storeId,
+      kind: notice.kind,
     })),
     settings: {
       storeName: setting?.storeName ?? 'Hera Pharmacy',

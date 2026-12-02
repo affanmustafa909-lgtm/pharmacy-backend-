@@ -5,6 +5,7 @@ import path from 'node:path'
 import { adminOrderRouter } from './routes/adminOrders.js'
 import { errorHandler } from './middleware/error.js'
 import { adminRouter } from './routes/admin.js'
+import { posRouter } from './routes/pos.js'
 import { authRouter } from './routes/auth.js'
 import { addressRouter } from './routes/addresses.js'
 import { catalogRouter } from './routes/catalog.js'
@@ -61,6 +62,7 @@ export function createApp() {
   app.use('/admin/reports', reportRouter)
   app.use('/admin/stock', stockRouter)
   app.use('/admin/purchasing', purchasingRouter)
+  app.use('/admin/pos', posRouter)
   app.use('/admin', teamRouter)
   app.use('/admin', adminRouter)
   app.use(errorHandler)

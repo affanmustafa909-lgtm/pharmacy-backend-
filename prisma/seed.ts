@@ -32,6 +32,8 @@ async function wipeAll() {
   await prisma.stockAlert.deleteMany()
   await prisma.prescription.deleteMany()
   await prisma.product.deleteMany()
+  await prisma.category.deleteMany()
+  await prisma.company.deleteMany()
   await prisma.rider.deleteMany()
   await prisma.notice.deleteMany()
   await prisma.payout.deleteMany()
@@ -352,32 +354,66 @@ async function main() {
     }
   }
 
+  const categoryNames = ['Medicines', 'Vitamins', 'Supplements', 'Devices']
+  const categoryByName: Record<string, string> = {}
+  for (const name of categoryNames) {
+    const row = await prisma.category.upsert({
+      where: { name },
+      create: { name },
+      update: {},
+    })
+    categoryByName[name] = row.id
+  }
+
+  const companyDefs = [
+    { name: 'hera.', code: 'HERA' },
+    { name: 'GSK', code: 'GSK' },
+  ]
+  const companyByName: Record<string, string> = {}
+  for (const company of companyDefs) {
+    const row = await prisma.company.upsert({
+      where: { name: company.name },
+      create: company,
+      update: { code: company.code },
+    })
+    companyByName[company.name] = row.id
+  }
+
   const products = [
-    { storeCode: 'ALI', sku: 'HER-CAL-090', name: 'Calcium Care', genericName: 'Calcium carbonate', strength: '600mg', category: 'Supplements', price: 29, unitLabel: '90 tablets', stock: 128, imageUrl: '/uploads/products/HER-CAL-090.jpg', description: 'Calcium with vitamin D3 for bone strength and everyday muscle support.' },
-    { storeCode: 'ALI', sku: 'HER-WMV-060', name: 'Women Multivitamin', genericName: 'Multivitamin', strength: 'Daily', category: 'Vitamins', price: 29.99, unitLabel: '60 capsules', stock: 86, imageUrl: '/uploads/products/HER-WMV-060.jpg', description: 'Daily multivitamin for energy, immunity, and hair, skin, and nails.' },
-    { storeCode: 'ALI', sku: 'HER-YAK-020', name: 'Yakapsule 500mg', genericName: 'Paracetamol', strength: '500mg', category: 'Medicines', price: 18.5, unitLabel: '20 tablets', stock: 240, imageUrl: '/uploads/products/HER-YAK-020.jpg', description: 'Fast-acting relief for mild fever and headaches.' },
-    { storeCode: 'ALI', sku: 'HER-IMC-060', name: 'Immune Boost C', genericName: 'Ascorbic acid', strength: '250mg', category: 'Vitamins', price: 24.5, unitLabel: '60 gummies', stock: 54, imageUrl: '/uploads/products/HER-IMC-060.jpg', description: 'Vitamin C gummies with zinc for year-round immune support.' },
-    { storeCode: 'CTY', sku: 'HER-LOR-030', name: 'Loradine 10mg', genericName: 'Loratadine', strength: '10mg', category: 'Medicines', price: 14.25, unitLabel: '30 tablets', stock: 42, rxRequired: true, imageUrl: '/uploads/products/HER-LOR-030.jpg', description: 'Non-drowsy allergy relief. Dispense against a valid prescription.' },
-    { storeCode: 'ALI', sku: 'HER-LOR-030', name: 'Loradine 10mg', genericName: 'Loratadine', strength: '10mg', category: 'Medicines', price: 13.5, unitLabel: '30 tablets', stock: 0, rxRequired: true, published: true, imageUrl: '/uploads/products/HER-LOR-030.jpg', description: 'Non-drowsy allergy relief. Dispense against a valid prescription.' },
-    { storeCode: 'HCP', sku: 'HER-LOR-030', name: 'Loradine 10mg', genericName: 'Loratadine', strength: '10mg', category: 'Medicines', price: 14.9, unitLabel: '30 tablets', stock: 18, rxRequired: true, imageUrl: '/uploads/products/HER-LOR-030.jpg', description: 'Non-drowsy allergy relief. Dispense against a valid prescription.' },
-    { storeCode: 'CTY', sku: 'HER-YAK-020', name: 'Yakapsule 500mg', genericName: 'Paracetamol', strength: '500mg', category: 'Medicines', price: 17.9, unitLabel: '20 tablets', stock: 80, imageUrl: '/uploads/products/HER-YAK-020.jpg', description: 'Fast-acting relief for mild fever and headaches.' },
-    { storeCode: 'HCP', sku: 'HER-GLU-050', name: 'Glucose Strips', genericName: 'Glucose oxidase strips', strength: 'N/A', category: 'Devices', price: 32.4, unitLabel: '50 count', stock: 6, imageUrl: '/uploads/products/HER-GLU-050.jpg', description: 'Blood glucose test strips.' },
-    { storeCode: 'NEW', sku: 'HER-YAK-020', name: 'Yakapsule 500mg', genericName: 'Paracetamol', strength: '500mg', category: 'Medicines', price: 16.5, unitLabel: '20 tablets', stock: 60, imageUrl: '/uploads/products/HER-YAK-020.jpg', description: 'Fast-acting relief for mild fever and headaches.' },
-    { storeCode: 'NEW', sku: 'HER-CAL-090', name: 'Calcium Care', genericName: 'Calcium carbonate', strength: '600mg', category: 'Supplements', price: 28, unitLabel: '90 tablets', stock: 40, imageUrl: '/uploads/products/HER-CAL-090.jpg', description: 'Calcium with vitamin D3 for bone strength.' },
+    { storeCode: 'ALI', sku: 'HER-CAL-090', barcode: '8901001001090', name: 'Calcium Care', genericName: 'Calcium carbonate', strength: '600mg', category: 'Supplements', price: 29, unitLabel: '90 tablets', stock: 128, imageUrl: '/uploads/products/HER-CAL-090.jpg', description: 'Calcium with vitamin D3 for bone strength and everyday muscle support.' },
+    { storeCode: 'ALI', sku: 'HER-WMV-060', barcode: '8901001001060', name: 'Women Multivitamin', genericName: 'Multivitamin', strength: 'Daily', category: 'Vitamins', price: 29.99, unitLabel: '60 capsules', stock: 86, imageUrl: '/uploads/products/HER-WMV-060.jpg', description: 'Daily multivitamin for energy, immunity, and hair, skin, and nails.' },
+    { storeCode: 'ALI', sku: 'HER-YAK-020', barcode: '8901001001020', name: 'Yakapsule 500mg', genericName: 'Paracetamol', strength: '500mg', category: 'Medicines', price: 18.5, unitLabel: '20 tablets', stock: 240, imageUrl: '/uploads/products/HER-YAK-020.jpg', description: 'Fast-acting relief for mild fever and headaches.' },
+    // Same-formula alternatives for scan / alternatives demos (Paracetamol family).
+    { storeCode: 'ALI', sku: 'HER-PAN-020', barcode: '8901001002020', name: 'Panadol 500mg', brand: 'GSK', genericName: 'Paracetamol', strength: '500mg', category: 'Medicines', price: 22, unitLabel: '20 tablets', stock: 120, imageUrl: '/uploads/products/HER-YAK-020.jpg', description: 'Paracetamol 500mg tablets for fever and mild pain. Same active ingredient as Yakapsule.' },
+    { storeCode: 'ALI', sku: 'HER-CALP-100', barcode: '8901001002100', name: 'Calpol Syrup', brand: 'GSK', genericName: 'Paracetamol', strength: '120mg/5ml', category: 'Medicines', price: 19.5, unitLabel: '100ml syrup', stock: 45, imageUrl: '/uploads/products/HER-YAK-020.jpg', description: 'Paracetamol oral suspension — same formula, different strength and form.' },
+    { storeCode: 'ALI', sku: 'HER-IMC-060', barcode: '8901001001061', name: 'Immune Boost C', genericName: 'Ascorbic acid', strength: '250mg', category: 'Vitamins', price: 24.5, unitLabel: '60 gummies', stock: 54, imageUrl: '/uploads/products/HER-IMC-060.jpg', description: 'Vitamin C gummies with zinc for year-round immune support.' },
+    { storeCode: 'CTY', sku: 'HER-LOR-030', barcode: '8901002001030', name: 'Loradine 10mg', genericName: 'Loratadine', strength: '10mg', category: 'Medicines', price: 14.25, unitLabel: '30 tablets', stock: 42, rxRequired: true, imageUrl: '/uploads/products/HER-LOR-030.jpg', description: 'Non-drowsy allergy relief. Dispense against a valid prescription.' },
+    { storeCode: 'ALI', sku: 'HER-LOR-030', barcode: '8901001001030', name: 'Loradine 10mg', genericName: 'Loratadine', strength: '10mg', category: 'Medicines', price: 13.5, unitLabel: '30 tablets', stock: 0, rxRequired: true, published: true, imageUrl: '/uploads/products/HER-LOR-030.jpg', description: 'Non-drowsy allergy relief. Dispense against a valid prescription.' },
+    { storeCode: 'HCP', sku: 'HER-LOR-030', barcode: '8901003001030', name: 'Loradine 10mg', genericName: 'Loratadine', strength: '10mg', category: 'Medicines', price: 14.9, unitLabel: '30 tablets', stock: 18, rxRequired: true, imageUrl: '/uploads/products/HER-LOR-030.jpg', description: 'Non-drowsy allergy relief. Dispense against a valid prescription.' },
+    { storeCode: 'CTY', sku: 'HER-YAK-020', barcode: '8901002001020', name: 'Yakapsule 500mg', genericName: 'Paracetamol', strength: '500mg', category: 'Medicines', price: 17.9, unitLabel: '20 tablets', stock: 80, imageUrl: '/uploads/products/HER-YAK-020.jpg', description: 'Fast-acting relief for mild fever and headaches.' },
+    { storeCode: 'HCP', sku: 'HER-GLU-050', barcode: '8901003001050', name: 'Glucose Strips', genericName: 'Glucose oxidase strips', strength: 'N/A', category: 'Devices', price: 32.4, unitLabel: '50 count', stock: 6, imageUrl: '/uploads/products/HER-GLU-050.jpg', description: 'Blood glucose test strips.' },
+    { storeCode: 'NEW', sku: 'HER-YAK-020', barcode: '8901004001020', name: 'Yakapsule 500mg', genericName: 'Paracetamol', strength: '500mg', category: 'Medicines', price: 16.5, unitLabel: '20 tablets', stock: 60, imageUrl: '/uploads/products/HER-YAK-020.jpg', description: 'Fast-acting relief for mild fever and headaches.' },
+    { storeCode: 'NEW', sku: 'HER-CAL-090', barcode: '8901004001090', name: 'Calcium Care', genericName: 'Calcium carbonate', strength: '600mg', category: 'Supplements', price: 28, unitLabel: '90 tablets', stock: 40, imageUrl: '/uploads/products/HER-CAL-090.jpg', description: 'Calcium with vitamin D3 for bone strength.' },
   ]
 
   for (const product of products) {
     const storeId = stores[product.storeCode].id
+    const brand = ('brand' in product && product.brand) || 'hera.'
+    const categoryId = categoryByName[product.category] || null
+    const companyId = companyByName[brand] || companyByName['hera.'] || null
     const created = await prisma.product.upsert({
       where: { storeId_sku: { storeId, sku: product.sku } },
       create: {
         storeId,
         sku: product.sku,
+        barcode: product.barcode,
         name: product.name,
-        brand: 'hera.',
+        brand,
         genericName: product.genericName,
         strength: product.strength,
         category: product.category,
+        categoryId,
+        companyId,
         price: dec(product.price),
         unitLabel: product.unitLabel,
         stock: product.stock,
@@ -390,6 +426,15 @@ async function main() {
       },
       update: {
         name: product.name,
+        brand,
+        barcode: product.barcode,
+        genericName: product.genericName,
+        strength: product.strength,
+        category: product.category,
+        categoryId,
+        companyId,
+        unitLabel: product.unitLabel,
+        description: product.description,
         price: dec(product.price),
         stock: product.stock,
         published: product.published ?? true,

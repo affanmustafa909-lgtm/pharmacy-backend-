@@ -270,6 +270,7 @@ export async function placeOrder(input: {
   items: { productId: string; quantity: number }[]
   promoCode?: string
   prescriptionNumber?: string
+  channel?: string
 }) {
   if (input.deliveryType !== 'pickup' && !input.addressLine.trim()) {
     throw new HttpError(400, 'Add a delivery address')
@@ -345,7 +346,7 @@ export async function placeOrder(input: {
         riderId: assignedRider?.id ?? null,
         status: 'placed',
         paymentStatus: isCod ? 'unpaid' : paymentStatus,
-        channel: 'Mobile app',
+        channel: input.channel || 'Mobile app',
         deliveryType: input.deliveryType,
         paymentLabel: input.paymentLabel,
         addressLine:
@@ -408,21 +409,21 @@ export async function placeOrder(input: {
           ],
         },
       },
-      include: { items: true, charges: true, store: true, rider: true, activities: true },
+      include: { items: true, charges: true, store: true, rider: true, activities: true, customer: true },
     })
 
-    // Pickup orders still surface on the pharmacy desk. Delivery orders notify
-    // only the assigned rider for that pharmacy â€” not a global broadcast.
-    if (input.deliveryType === 'pickup') {
-      await tx.notice.create({
-        data: {
-          title: 'New pickup order',
-          body: `${created.number} was placed at ${created.store.name}.`,
-          at: 'Just now',
-          page: 'orders',
-        },
-      })
-    }
+    const itemSummary = created.items.map((item) => `${item.name}×${item.quantity}`).join(', ')
+    const customerLabel = created.customer?.name || 'Customer'
+    await tx.notice.create({
+      data: {
+        title: 'Customer App order received',
+        body: `${created.number} from ${customerLabel} at ${created.store.name}: ${itemSummary}. ${input.deliveryType === 'pickup' ? 'Pickup' : 'Delivery'} · ${input.paymentLabel}.`,
+        at: 'Just now',
+        page: 'orders',
+        storeId: created.storeId,
+        kind: 'customer_app_order',
+      },
+    })
 
     return created
    }, { maxWait: 10000, timeout: 30000 })

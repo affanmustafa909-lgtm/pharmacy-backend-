@@ -428,16 +428,39 @@ model RiderDeviceToken {
   @@index([riderId])
 }
 
+model Category {
+  id        String    @id @default(cuid())
+  name      String    @unique
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  products  Product[]
+}
+
+model Company {
+  id        String    @id @default(cuid())
+  name      String    @unique
+  code      String    @default("")
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  products  Product[]
+}
+
 model Product {
   id                String           @id @default(cuid())
   storeId           String
   store             Store            @relation(fields: [storeId], references: [id])
   sku               String
+  /// Optional retail barcode / QR payload. Null when unset (empty codes must not collide).
+  barcode           String?
   name              String
   brand             String           @default("hera.")
   genericName       String           @default("")
   strength          String           @default("")
   category          String           @default("Medicines")
+  categoryId        String?
+  categoryRef       Category?        @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  companyId         String?
+  company           Company?         @relation(fields: [companyId], references: [id], onDelete: SetNull)
   unitLabel         String           @default("1 unit")
   description       String           @default("")
   imageUrl          String           @default("")
@@ -460,10 +483,14 @@ model Product {
   favorites         CustomerFavorite[]
 
   @@unique([storeId, sku])
+  @@unique([storeId, barcode])
   @@index([storeId])
   @@index([name])
   @@index([genericName])
   @@index([sku])
+  @@index([barcode])
+  @@index([categoryId])
+  @@index([companyId])
 }
 
 model InventoryBatch {
@@ -887,7 +914,12 @@ model Notice {
   at        String
   read      Boolean  @default(false)
   page      String
+  storeId   String?
+  kind      String   @default("general")
   createdAt DateTime @default(now())
+
+  @@index([storeId, createdAt])
+  @@index([kind, read])
 }
 
 model Payout {

@@ -24,6 +24,12 @@ import {
   writeAudit,
 } from '../services/permissions.js'
 import { recordStockMovement } from '../services/inventory.js'
+import {
+  assertBarcodeAvailable,
+  ensureCategory,
+  ensureCompany,
+  normalizeBarcode,
+} from '../services/masterData.js'
 import { buildSnapshot } from '../services/snapshot.js'
 import { sendStaffMessage } from '../services/pharmacistChat.js'
 
@@ -54,6 +60,10 @@ const productInput = z.object({
   genericName: z.string().trim().max(120).optional(),
   strength: z.string().trim().max(40).optional(),
   category: z.string().trim().max(80).optional(),
+  categoryId: z.string().trim().min(1).optional(),
+  companyId: z.string().trim().min(1).optional(),
+  companyName: z.string().trim().max(80).optional(),
+  barcode: z.string().trim().max(64).optional().nullable(),
   price: z.number().min(0),
   unitLabel: z.string().trim().max(80).optional(),
   stock: z.number().int().min(0),
@@ -159,6 +169,10 @@ adminRouter.get('/products', async (req, res, next) => {
     )
   const q = String(req.query.q ?? '').trim()
   const storeId = String(req.query.storeId ?? '')
+  const categoryId = String(req.query.categoryId ?? '').trim()
+  const companyId = String(req.query.companyId ?? '').trim()
+  const category = String(req.query.category ?? '').trim()
+  const barcode = String(req.query.barcode ?? '').trim()
 
     if (storeId) await assertStoreAccess(req.user!, storeId)
 
@@ -169,11 +183,19 @@ adminRouter.get('/products', async (req, res, next) => {
         ? { storeId: { in: allowed.length ? allowed : ['__none__'] } }
         : {}),
     ...(storeId ? { storeId } : {}),
+    ...(categoryId ? { categoryId } : {}),
+    ...(companyId ? { companyId } : {}),
+    ...(category ? { category: { equals: category, mode: 'insensitive' } } : {}),
+    ...(barcode ? { barcode } : {}),
     ...(q
         ? {
             OR: [
               { name: { contains: q, mode: 'insensitive' } },
               { sku: { contains: q, mode: 'insensitive' } },
+              { brand: { contains: q, mode: 'insensitive' } },
+              { genericName: { contains: q, mode: 'insensitive' } },
+              { category: { contains: q, mode: 'insensitive' } },
+              { barcode: { contains: q, mode: 'insensitive' } },
             ],
           }
       : {}),
@@ -183,7 +205,7 @@ adminRouter.get('/products', async (req, res, next) => {
     prisma.product.count({ where }),
       prisma.product.findMany({
         where,
-        include: { store: true },
+        include: { store: true, categoryRef: true, company: true },
         orderBy: { name: 'asc' },
         skip,
         take: pageSize,
@@ -204,6 +226,10 @@ adminRouter.get('/products', async (req, res, next) => {
         genericName: product.genericName,
         strength: product.strength,
       category: product.category,
+      categoryId: product.categoryId,
+      companyId: product.companyId,
+      companyName: product.company?.name || product.brand,
+      barcode: product.barcode || '',
       price: money(product.price),
       unitLabel: product.unitLabel,
       sku: product.sku,
@@ -228,29 +254,155 @@ adminRouter.get('/products', async (req, res, next) => {
 
 adminRouter.get('/categories', async (req, res, next) => {
   try {
+    const master = await prisma.category.findMany({ orderBy: { name: 'asc' } })
     const allowed = await accessibleStoreIds(req.user!)
-
     const where: Prisma.ProductWhereInput = allowed
       ? { storeId: { in: allowed.length ? allowed : ['__none__'] } }
       : {}
-
     const rows = await prisma.product.findMany({
       where,
       select: { category: true },
       distinct: ['category'],
       orderBy: { category: 'asc' },
     })
-
-  const defaults = ['Medicines', 'Vitamins', 'Supplements', 'Devices']
-
-    const categories = [
+    const defaults = ['Medicines', 'Vitamins', 'Supplements', 'Devices']
+    const names = [
       ...new Set([
         ...defaults,
+        ...master.map((row) => row.name),
         ...rows.map((row) => row.category).filter(Boolean),
       ]),
-    ].sort()
+    ].sort((a, b) => a.localeCompare(b))
+    res.json({
+      categories: names,
+      items: master.length
+        ? master
+        : names.map((name) => ({ id: name, name })),
+    })
+  } catch (error) {
+    next(error)
+  }
+})
 
-  res.json({ categories })
+adminRouter.post('/categories', async (req, res, next) => {
+  try {
+    const body = z.object({ name: z.string().trim().min(1).max(80) }).parse(req.body)
+    const created = await prisma.category.upsert({
+      where: { name: body.name },
+      create: { name: body.name },
+      update: {},
+    })
+    res.status(201).json({ category: created })
+  } catch (error) {
+    next(zodFail(error))
+  }
+})
+
+adminRouter.patch('/categories/:id', async (req, res, next) => {
+  try {
+    const body = z.object({ name: z.string().trim().min(1).max(80) }).parse(req.body)
+    const existing = await prisma.category.findUnique({ where: { id: req.params.id } })
+    if (!existing) throw new HttpError(404, 'Category not found')
+    const updated = await prisma.category.update({
+      where: { id: existing.id },
+      data: { name: body.name },
+    })
+    await prisma.product.updateMany({
+      where: { categoryId: existing.id },
+      data: { category: body.name },
+    })
+    res.json({ category: updated })
+  } catch (error) {
+    next(zodFail(error))
+  }
+})
+
+adminRouter.delete('/categories/:id', async (req, res, next) => {
+  try {
+    const existing = await prisma.category.findUnique({ where: { id: req.params.id } })
+    if (!existing) throw new HttpError(404, 'Category not found')
+    await prisma.product.updateMany({
+      where: { categoryId: existing.id },
+      data: { categoryId: null },
+    })
+    await prisma.category.delete({ where: { id: existing.id } })
+    res.status(204).end()
+  } catch (error) {
+    next(error)
+  }
+})
+
+adminRouter.get('/companies', async (req, res, next) => {
+  try {
+    const q = String(req.query.q ?? '').trim()
+    const items = await prisma.company.findMany({
+      where: q ? { name: { contains: q, mode: 'insensitive' } } : undefined,
+      orderBy: { name: 'asc' },
+    })
+    res.json({ companies: items, items })
+  } catch (error) {
+    next(error)
+  }
+})
+
+adminRouter.post('/companies', async (req, res, next) => {
+  try {
+    const body = z
+      .object({
+        name: z.string().trim().min(1).max(80),
+        code: z.string().trim().max(40).optional(),
+      })
+      .parse(req.body)
+    const created = await prisma.company.upsert({
+      where: { name: body.name },
+      create: { name: body.name, code: body.code || '' },
+      update: { code: body.code || '' },
+    })
+    res.status(201).json({ company: created })
+  } catch (error) {
+    next(zodFail(error))
+  }
+})
+
+adminRouter.patch('/companies/:id', async (req, res, next) => {
+  try {
+    const body = z
+      .object({
+        name: z.string().trim().min(1).max(80).optional(),
+        code: z.string().trim().max(40).optional(),
+      })
+      .parse(req.body)
+    const existing = await prisma.company.findUnique({ where: { id: req.params.id } })
+    if (!existing) throw new HttpError(404, 'Company not found')
+    const updated = await prisma.company.update({
+      where: { id: existing.id },
+      data: {
+        ...(body.name != null ? { name: body.name } : {}),
+        ...(body.code != null ? { code: body.code } : {}),
+      },
+    })
+    if (body.name) {
+      await prisma.product.updateMany({
+        where: { companyId: existing.id },
+        data: { brand: body.name },
+      })
+    }
+    res.json({ company: updated })
+  } catch (error) {
+    next(zodFail(error))
+  }
+})
+
+adminRouter.delete('/companies/:id', async (req, res, next) => {
+  try {
+    const existing = await prisma.company.findUnique({ where: { id: req.params.id } })
+    if (!existing) throw new HttpError(404, 'Company not found')
+    await prisma.product.updateMany({
+      where: { companyId: existing.id },
+      data: { companyId: null },
+    })
+    await prisma.company.delete({ where: { id: existing.id } })
+    res.status(204).end()
   } catch (error) {
     next(error)
   }
@@ -267,15 +419,45 @@ adminRouter.post('/products', async (req, res, next) => {
       body.sku?.trim() ||
       `HER-${body.name.replace(/[^a-zA-Z0-9]/g, '').slice(0, 3).toUpperCase().padEnd(3, 'X')}-${Date.now().toString(36).slice(-4).toUpperCase()}`
 
+    let categoryName = body.category || 'Medicines'
+    let categoryId = body.categoryId || null
+    if (categoryId) {
+      const cat = await prisma.category.findUnique({ where: { id: categoryId } })
+      if (!cat) throw new HttpError(400, 'Category not found')
+      categoryName = cat.name
+    } else {
+      const ensured = await ensureCategory(categoryName)
+      categoryId = ensured?.id ?? null
+      if (ensured) categoryName = ensured.name
+    }
+
+    let companyId = body.companyId || null
+    let brand = body.brand || 'hera.'
+    if (companyId) {
+      const company = await prisma.company.findUnique({ where: { id: companyId } })
+      if (!company) throw new HttpError(400, 'Company not found')
+      brand = company.name
+    } else if (body.companyName || body.brand) {
+      const company = await ensureCompany(body.companyName || body.brand)
+      companyId = company?.id ?? null
+      if (company) brand = company.name
+    }
+
+    const barcode = await normalizeBarcode(body.barcode)
+    await assertBarcodeAvailable({ storeId: body.storeId, barcode })
+
     const created = await prisma.product.create({
       data: {
         storeId: body.storeId,
         sku,
+        barcode,
         name: body.name,
-        brand: body.brand || 'hera.',
+        brand,
         genericName: body.genericName || '',
         strength: body.strength || '',
-        category: body.category || 'Medicines',
+        category: categoryName,
+        categoryId,
+        companyId,
         price: dec(body.price),
         unitLabel: body.unitLabel || '1 unit',
         stock: body.stock,
@@ -334,6 +516,7 @@ adminRouter.patch('/products/:id', async (req, res, next) => {
     track('category', existing.category, patch.category)
     track('unitLabel', existing.unitLabel, patch.unitLabel)
     track('sku', existing.sku, patch.sku)
+    track('barcode', existing.barcode || '', patch.barcode ?? undefined)
     track('batch', existing.batch, patch.batch)
     track('expiry', existing.expiry, patchExpiry)
     track('rxRequired', existing.rxRequired, patch.rxRequired)
@@ -343,15 +526,54 @@ adminRouter.patch('/products/:id', async (req, res, next) => {
     track('storeId', existing.storeId, patch.storeId)
     const oldPrice = money(existing.price)
 
+    let nextCategory = patch.category
+    let nextCategoryId = patch.categoryId
+    if (patch.categoryId) {
+      const cat = await prisma.category.findUnique({ where: { id: patch.categoryId } })
+      if (!cat) throw new HttpError(400, 'Category not found')
+      nextCategory = cat.name
+      nextCategoryId = cat.id
+    } else if (patch.category != null) {
+      const ensured = await ensureCategory(patch.category)
+      nextCategoryId = ensured?.id
+      nextCategory = ensured?.name ?? patch.category
+    }
+
+    let nextBrand = patch.brand
+    let nextCompanyId = patch.companyId
+    if (patch.companyId) {
+      const company = await prisma.company.findUnique({ where: { id: patch.companyId } })
+      if (!company) throw new HttpError(400, 'Company not found')
+      nextBrand = company.name
+      nextCompanyId = company.id
+    } else if (patch.companyName != null || patch.brand != null) {
+      const company = await ensureCompany(patch.companyName || patch.brand)
+      nextCompanyId = company?.id
+      if (company) nextBrand = company.name
+    }
+
+    const nextBarcode =
+      patch.barcode !== undefined ? await normalizeBarcode(patch.barcode) : undefined
+    if (nextBarcode !== undefined) {
+      await assertBarcodeAvailable({
+        storeId: patch.storeId || existing.storeId,
+        barcode: nextBarcode,
+        excludeProductId: existing.id,
+      })
+    }
+
     await prisma.product.update({
       where: { id: existing.id },
       data: {
         ...(patch.storeId ? { storeId: patch.storeId } : {}),
         ...(patch.name != null ? { name: patch.name } : {}),
-        ...(patch.brand != null ? { brand: patch.brand } : {}),
+        ...(nextBrand != null ? { brand: nextBrand } : {}),
         ...(patch.genericName != null ? { genericName: patch.genericName } : {}),
         ...(patch.strength != null ? { strength: patch.strength } : {}),
-        ...(patch.category != null ? { category: patch.category } : {}),
+        ...(nextCategory != null ? { category: nextCategory } : {}),
+        ...(nextCategoryId !== undefined ? { categoryId: nextCategoryId || null } : {}),
+        ...(nextCompanyId !== undefined ? { companyId: nextCompanyId || null } : {}),
+        ...(nextBarcode !== undefined ? { barcode: nextBarcode } : {}),
         ...(patch.price != null ? { price: dec(patch.price) } : {}),
         ...(patch.unitLabel != null ? { unitLabel: patch.unitLabel } : {}),
         // stock is not written here. A stock edit goes through the stock history below.
