@@ -1,5 +1,7 @@
 
 import { Router } from 'express'
+import multer from 'multer'
+import { z } from 'zod'
 import { isExpired } from '../lib/expiry.js'
 import { HttpError } from '../lib/http.js'
 import { prisma } from '../lib/prisma.js'
@@ -11,8 +13,27 @@ import { getStoreOrderEligibility } from '../domain/storeAvailability.js'
 import { money } from '../services/money.js'
 import { normalizeMobileConfig } from '../services/mobileConfig.js'
 import { sellableStock } from '../services/inventory.js'
+import { findMedicineAlternatives } from '../services/medicineAlternatives.js'
+import { recognizeImageText } from '../services/scanOcr.js'
 
 export const catalogRouter = Router()
+
+function routeParam(value: string | string[] | undefined, name: string) {
+  const id = Array.isArray(value) ? value[0] : value
+  if (!id) throw new HttpError(400, `Missing ${name}`)
+  return id
+}
+
+const scanImageUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 8 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    if (!file.mimetype.startsWith('image/')) {
+      return cb(new HttpError(400, 'Upload an image of the prescription or medicine label'))
+    }
+    return cb(null, true)
+  },
+})
 
 catalogRouter.get('/mobile-config', async (_req, res, next) => {
   try {
@@ -367,6 +388,123 @@ catalogRouter.get('/products/:id', async (req, res, next) => {
   }
 })
 
+/** Same-formula / active-ingredient alternatives for a catalog product. */
+catalogRouter.get('/products/:id/alternatives', async (req, res, next) => {
+  try {
+    const storeId = String(req.query.storeId ?? '').trim() || undefined
+    const preferExact = String(req.query.exact ?? '') === '1'
+    const result = await findMedicineAlternatives({
+      productId: req.params.id,
+      storeId,
+      preferExact,
+    })
+    res.json(result)
+  } catch (error) {
+    next(error)
+  }
+})
+
+/**
+ * Identify a medicine from scan text / name query and return same-formula alternatives.
+ * Used by mobile Scan and the customer / desk portals.
+ */
+catalogRouter.post('/scan/identify', async (req, res, next) => {
+  try {
+    const body = z
+      .object({
+        productId: z.string().trim().min(1).optional(),
+        query: z.string().trim().max(200).optional(),
+        scannedText: z.string().trim().max(4000).optional(),
+        storeId: z.string().trim().min(1).optional(),
+        preferExact: z.boolean().optional(),
+      })
+      .parse(req.body)
+
+    if (!body.productId && !body.query && !body.scannedText) {
+      throw new HttpError(400, 'Provide scanned text, a medicine name, or a product id')
+    }
+
+    const result = await findMedicineAlternatives({
+      productId: body.productId,
+      query: body.query,
+      scannedText: body.scannedText,
+      storeId: body.storeId,
+      preferExact: body.preferExact,
+    })
+    res.json(result)
+  } catch (error) {
+    next(
+      error instanceof z.ZodError
+        ? new HttpError(400, error.issues[0]?.message || 'Check scan identify details')
+        : error,
+    )
+  }
+})
+
+/** OCR a captured prescription / label image. Returns extracted text only — never invents medicine names. */
+catalogRouter.post('/scan/ocr', (req, res, next) => {
+  scanImageUpload.single('image')(req, res, async (uploadError) => {
+    try {
+      if (uploadError) throw uploadError
+      if (!req.file?.buffer?.length) {
+        throw new HttpError(400, 'Capture or upload an image to extract medicine text')
+      }
+      const ocr = await recognizeImageText({ buffer: req.file.buffer })
+      if (!ocr.text) {
+        throw new HttpError(
+          422,
+          'No readable text was found in this image. Try again with clearer focus and lighting.',
+        )
+      }
+      res.json({
+        text: ocr.text,
+        medicineHint: ocr.medicineHint,
+        confidence: ocr.confidence,
+      })
+    } catch (error) {
+      next(error)
+    }
+  })
+})
+
+/**
+ * OCR an image, then identify same-formula alternatives from the extracted text.
+ * Used by mobile camera/gallery scan so placeholder OCR is never required.
+ */
+catalogRouter.post('/scan/analyze', (req, res, next) => {
+  scanImageUpload.single('image')(req, res, async (uploadError) => {
+    try {
+      if (uploadError) throw uploadError
+      if (!req.file?.buffer?.length) {
+        throw new HttpError(400, 'Capture or upload an image to scan')
+      }
+      const storeId = String(req.body?.storeId ?? '').trim() || undefined
+      const ocr = await recognizeImageText({ buffer: req.file.buffer })
+      if (!ocr.text) {
+        throw new HttpError(
+          422,
+          'No readable text was found in this image. Try again with clearer focus and lighting.',
+        )
+      }
+      const identify = await findMedicineAlternatives({
+        scannedText: ocr.text,
+        query: ocr.medicineHint || undefined,
+        storeId,
+      })
+      res.json({
+        ocr: {
+          text: ocr.text,
+          medicineHint: ocr.medicineHint,
+          confidence: ocr.confidence,
+        },
+        ...identify,
+      })
+    } catch (error) {
+      next(error)
+    }
+  })
+})
+
 catalogRouter.get('/products/:id/availability', async (req, res, next) => {
   try {
     const product = await prisma.product.findUnique({
@@ -430,7 +568,7 @@ catalogRouter.post(
 
   try {
     const product = await prisma.product.findUnique({
-      where: { id: req.params.id },
+      where: { id: routeParam(req.params.id, 'product id') },
       include: { store: true },
     })
 
@@ -493,7 +631,7 @@ catalogRouter.delete(
   async (req, res, next) => {
   try {
     const product = await prisma.product.findUnique({
-      where: { id: req.params.id },
+      where: { id: routeParam(req.params.id, 'product id') },
     })
 
     if (!product) {

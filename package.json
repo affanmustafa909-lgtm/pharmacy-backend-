@@ -7,7 +7,10 @@
     "dev": "tsx watch src/index.ts",
     "start": "tsx src/index.ts",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test src/domain/charges.test.ts",
+    "test": "tsx --test src/domain/charges.test.ts src/services/storeReviews.test.ts src/services/aiAssistant.test.ts src/services/pharmacistChat.test.ts src/services/orderStatus.test.ts src/services/scanOcr.test.ts src/services/scanOcr.recognize.test.ts src/services/medicineAlternatives.test.ts src/services/cod.test.ts",
+    "test:reviews": "tsx --test src/services/storeReviews.test.ts src/routes/reviews.integration.test.ts",
+    "test:mob06": "tsx --test src/services/aiAssistant.test.ts src/services/pharmacistChat.test.ts src/routes/pharmacistChat.integration.test.ts",
+    "test:rider": "tsx --test src/services/orderStatus.test.ts src/services/cod.test.ts src/routes/rider.delivery.integration.test.ts src/routes/rider.assignment.integration.test.ts src/routes/rider.reject.cod.integration.test.ts",
     "db:push": "prisma db push",
     "db:seed": "tsx prisma/seed.ts",
     "db:setup": "prisma db push && tsx prisma/seed.ts"
@@ -22,9 +25,11 @@
     "dotenv": "^17.2.2",
     "exceljs": "^4.4.0",
     "express": "^5.1.0",
+    "firebase-admin": "^13.10.0",
     "helmet": "^8.1.0",
     "jsonwebtoken": "^9.0.2",
     "multer": "^2.0.2",
+    "tesseract.js": "^5.1.1",
     "zod": "^3.25.76"
   },
   "devDependencies": {

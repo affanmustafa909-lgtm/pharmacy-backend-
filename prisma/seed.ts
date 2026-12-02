@@ -71,7 +71,8 @@ async function main() {
     sun: { open: '10:00', close: '23:00' },
   }
 
-  // Pins are in Karachi so PK customer map pins (and emulator PK seeds) get coverage.
+  // Karachi demo pins for PK coverage on first create; re-seed update below does not
+  // overwrite address/city/coords so Admin map edits are preserved.
   const storeDefs = [
     {
       code: 'ALI',
@@ -138,20 +139,17 @@ async function main() {
         acceptingOrders: true,
         isOpen: true,
       },
+      // Do not overwrite address/city/coords on re-seed (preserves Admin edits; avoids NYC defaults).
       update: {
         name: def.name,
-        address: def.address,
-        city: def.city,
+        // Intentionally omit address/city/coords so Admin map edits survive re-seed.
         openUntil: def.openUntil,
         pharmacist: def.pharmacist,
-        phone: def.phone,
         rating: def.rating,
         weeklyHours: defaultHours,
         status: 'active',
         acceptingOrders: true,
         isOpen: true,
-        mapLat: def.mapLat,
-        mapLng: def.mapLng,
         maxDeliveryDistanceKm: def.maxDeliveryDistanceKm,
       },
     })
@@ -168,8 +166,8 @@ async function main() {
       canChangePrice: true,
       canRefund: true,
       passwordHash: await hashPassword(adminPassword),
-      phone: '+1 (212) 555-0100',
-      city: 'New York, NY',
+      phone: '',
+      city: '',
     },
     update: {
       role: 'ADMIN',
@@ -188,7 +186,7 @@ async function main() {
       deskRole: 'PHARMACIST',
       storeId: stores.CTY.id,
       passwordHash: await hashPassword(staffPassword),
-      city: 'New York, NY',
+      city: '',
     },
     update: {
       role: 'STAFF',
@@ -208,8 +206,8 @@ async function main() {
       canChangePrice: true,
       canRefund: false,
       passwordHash: await hashPassword(managerPassword),
-      phone: '+1 (212) 555-0198',
-      city: 'New York, NY',
+      phone: '',
+      city: '',
     },
     update: {
       role: 'STAFF',
@@ -220,19 +218,18 @@ async function main() {
       passwordHash: await hashPassword(managerPassword),
     },
   })
-  const michael = await prisma.user.upsert({
+  await prisma.user.upsert({
     where: { email: 'michael.johnson@email.com' },
     create: {
       email: 'michael.johnson@email.com',
       name: 'Michael Johnson',
       role: 'CUSTOMER',
       passwordHash: await hashPassword(customerPassword),
-      phone: '+1 (212) 555-0148',
-      city: 'New York, NY',
+      phone: '',
+      city: '',
     },
     update: {
       passwordHash: await hashPassword(customerPassword),
-      phone: '+1 (212) 555-0148',
     },
   })
 
@@ -453,15 +450,7 @@ async function main() {
     update: { active: true },
   })
 
-  const addressCount = await prisma.customerAddress.count({ where: { customerId: michael.id } })
-  if (addressCount === 0) {
-    await prisma.customerAddress.createMany({
-      data: [
-        { customerId: michael.id, label: 'Home', line: '245 Park Ave, New York, NY', isDefault: true },
-        { customerId: michael.id, label: 'Work', line: '350 5th Ave, New York, NY', isDefault: false },
-      ],
-    })
-  }
+  // Do not seed demo customer delivery addresses (avoids hardcoded city fallbacks).
 
   const customCount = await prisma.store.count({ where: { code: { notIn: [...DEMO_CODES] } } })
   console.log(`Seeded owner ava@hera.care / ${adminPassword}`)

@@ -61,17 +61,11 @@ const DEFAULT_DISTANCE_TIERS = [
 async function main() {
   const stores = await prisma.store.findMany()
   for (const store of stores) {
-    // Ensure store has map coordinates, city, country, and max delivery distance
+    // Fill city only when parseable from the real store address — never invent a city or coords.
     const storePatch: Record<string, unknown> = {}
-    if (store.mapLat == null || store.mapLng == null) {
-      storePatch.mapLat = 40.7549
-      storePatch.mapLng = -73.974
-    }
     if (!store.city) {
-      storePatch.city = extractCityFromAddress(store.address) || 'New York'
-    }
-    if (!store.country) {
-      storePatch.country = 'United States'
+      const parsed = extractCityFromAddress(store.address)
+      if (parsed) storePatch.city = parsed
     }
     if (store.maxDeliveryDistanceKm == null) {
       storePatch.maxDeliveryDistanceKm = 30
@@ -127,29 +121,23 @@ async function main() {
     console.log(store.code, 'configured distance-based delivery charge tiers')
   }
 
-  // Backfill structured details on existing customer addresses if empty
+  // Parse street/city from the address line only when present — do not invent cities or map coords.
   const addresses = await prisma.customerAddress.findMany()
   for (const addr of addresses) {
-    if (!addr.country && !addr.city && !addr.subCity) {
+    if (!addr.country && !addr.city && !addr.subCity && addr.line.trim()) {
       const parts = addr.line.split(',').map((s) => s.trim()).filter(Boolean)
       const street = parts[0] ?? addr.line
-      const city = parts[1] ?? 'New York'
-      const stateZip = (parts[2] ?? 'NY 10017').split(/\s+/)
-      const state = stateZip[0] ?? 'NY'
-      const postalCode = stateZip[1] ?? '10017'
-      const subCity = addr.label.toLowerCase().includes('work') ? 'Midtown East' : 'Manhattan'
-      const country = 'United States'
+      const city = parts[1] ?? ''
+      const stateZip = (parts[2] ?? '').split(/\s+/).filter(Boolean)
+      const state = stateZip[0] ?? ''
+      const postalCode = stateZip[1] ?? ''
       await prisma.customerAddress.update({
         where: { id: addr.id },
         data: {
           street,
-          subCity,
           city,
           state,
-          country,
           postalCode,
-          latitude: addr.latitude ?? 40.758,
-          longitude: addr.longitude ?? -73.9855,
         },
       })
       console.log('Backfilled structured fields for address:', addr.label)

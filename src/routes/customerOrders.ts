@@ -472,12 +472,15 @@ customerOrderRouter.post('/buy-again', async (req, res, next) => {
       .object({
         orderNumber: z.string().min(1),
         storeId: z.string().optional(),
+        /** Optional SKU for individual product buy-again from an order. */
+        sku: z.string().trim().min(1).optional(),
       })
       .parse(req.body)
     const result = await recheckBuyAgain({
       customerId: req.user!.id,
       orderNumber: body.orderNumber,
       storeId: body.storeId,
+      sku: body.sku,
     })
     res.json(result)
   } catch (error) {
@@ -498,6 +501,58 @@ customerOrderRouter.get('/:number/messages', async (req, res, next) => {
       riderName: order.rider?.name ?? null,
       riderPhone: order.rider?.phone ?? null,
       messages,
+    })
+  } catch (error) {
+    next(error)
+  }
+})
+
+/** Live rider GPS for the customer tracking screen. */
+customerOrderRouter.get('/:number/tracking', async (req, res, next) => {
+  try {
+    const { locationFreshness } = await import('../services/locationFreshness.js')
+    const order = await prisma.order.findFirst({
+      where: { number: req.params.number, customerId: req.user!.id },
+      include: {
+        rider: true,
+        store: { select: { id: true, name: true, mapLat: true, mapLng: true, address: true } },
+      },
+    })
+    if (!order) throw new HttpError(404, 'Order not found')
+
+    const recordedAt = order.rider?.lastLocationAt ?? null
+    const freshest = locationFreshness({
+      latitude: order.rider?.lastLat,
+      longitude: order.rider?.lastLng,
+      recordedAt,
+    })
+
+    res.json({
+      orderNumber: order.number,
+      status: order.status,
+      deliveryType: order.deliveryType,
+      addressLine: order.addressLine,
+      rider: order.rider
+        ? {
+            id: order.rider.id,
+            name: order.rider.name,
+            phone: order.rider.phone,
+            vehicle: order.rider.vehicle,
+            latitude: freshest.hasCoords ? order.rider.lastLat : null,
+            longitude: freshest.hasCoords ? order.rider.lastLng : null,
+            recordedAt: recordedAt?.toISOString() ?? null,
+            stale: freshest.stale,
+            freshness: freshest.freshness,
+            ageMs: freshest.ageMs,
+          }
+        : null,
+      store: {
+        id: order.store.id,
+        name: order.store.name,
+        address: order.store.address,
+        latitude: order.store.mapLat,
+        longitude: order.store.mapLng,
+      },
     })
   } catch (error) {
     next(error)

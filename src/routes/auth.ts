@@ -666,7 +666,7 @@ authRouter.post(
           password: z.string().min(6).max(120),
           phone: z.string().trim().min(6).max(40),
           vehicle: z.string().trim().max(40).optional(),
-          preferredStoreId: z.string().trim().min(1).optional(),
+          preferredStoreId: z.string().trim().min(1),
           notes: z.string().trim().max(240).optional(),
         })
         .parse(req.body)
@@ -689,12 +689,10 @@ authRouter.post(
       if (!idDoc) throw new HttpError(400, 'Upload your national ID / identity document')
       if (!licenseDoc) throw new HttpError(400, 'Upload your driving license')
 
-      if (body.preferredStoreId) {
-        const store = await prisma.store.findFirst({
-          where: { id: body.preferredStoreId, status: 'active' },
-        })
-        if (!store) throw new HttpError(400, 'Preferred pharmacy was not found')
-      }
+      const preferredStore = await prisma.store.findFirst({
+        where: { id: body.preferredStoreId, status: 'active' },
+      })
+      if (!preferredStore) throw new HttpError(400, 'Preferred pharmacy was not found')
 
       const passwordHash = await hashPassword(body.password)
       const user = await prisma.user.create({
@@ -704,14 +702,14 @@ authRouter.post(
           name: body.name,
           phone: body.phone,
           role: 'RIDER',
-          storeId: body.preferredStoreId ?? null,
+          storeId: preferredStore.id,
         },
       })
 
       const rider = await prisma.rider.create({
         data: {
           userId: user.id,
-          storeId: body.preferredStoreId ?? null,
+          storeId: preferredStore.id,
           name: body.name,
           phone: body.phone,
           vehicle: body.vehicle?.trim() || 'Bike',
@@ -730,7 +728,7 @@ authRouter.post(
           title: 'New rider application',
           body: `${rider.name} applied as a rider and uploaded documents for review.`,
           at: 'Just now',
-          page: 'pharmacies',
+          page: 'riders',
         },
       }).catch(() => undefined)
 

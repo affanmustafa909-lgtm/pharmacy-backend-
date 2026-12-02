@@ -1,5 +1,6 @@
 import type { Prisma } from '@prisma/client'
 import { prisma } from '../lib/prisma.js'
+import { sendRiderPush } from './fcm.js'
 
 export async function notifyCustomer(input: {
   customerId: string
@@ -27,7 +28,7 @@ export async function notifyRiderInbox(input: {
   body: string
   data?: Prisma.InputJsonValue
 }) {
-  return prisma.riderNotification.create({
+  const row = await prisma.riderNotification.create({
     data: {
       riderId: input.riderId,
       userId: input.userId ?? null,
@@ -37,4 +38,20 @@ export async function notifyRiderInbox(input: {
       data: input.data ?? {},
     },
   })
+
+  const dataObject =
+    input.data && typeof input.data === 'object' && !Array.isArray(input.data)
+      ? (input.data as Record<string, unknown>)
+      : {}
+
+  // Best-effort remote push — never fail the primary inbox write.
+  void sendRiderPush({
+    riderId: input.riderId,
+    notificationId: row.id,
+    title: input.title,
+    body: input.body,
+    data: { ...dataObject, type: input.type },
+  }).catch(() => undefined)
+
+  return row
 }

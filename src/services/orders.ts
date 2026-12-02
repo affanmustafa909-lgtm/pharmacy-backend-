@@ -9,6 +9,7 @@ import { notifyCustomer, notifyRiderInbox } from './notifications.js'
 import { getDeliveryDistanceKm } from './distance.js'
 import { formatAddressLine as formatCustomerLine } from './deliveryAddress.js'
 import { geocodeStructuredAddress } from './geocode.js'
+import { codPayload, isCodPaymentLabel } from './cod.js'
 import { dec, money } from './money.js'
 import { attachPaymentToCheckout, claimPaymentForCheckout } from './payments.js'
 import { findAssignedRiderForStore } from './riders.js'
@@ -332,6 +333,8 @@ export async function placeOrder(input: {
         remaining -= take
       }
     }
+    const isCod = isCodPaymentLabel(input.paymentLabel)
+    const orderTotal = dec(quoted.charges.total)
     const created = await tx.order.create({
       data: {
         number,
@@ -341,7 +344,7 @@ export async function placeOrder(input: {
         paymentTransactionId: input.paymentTransactionId,
         riderId: assignedRider?.id ?? null,
         status: 'placed',
-        paymentStatus,
+        paymentStatus: isCod ? 'unpaid' : paymentStatus,
         channel: 'Mobile app',
         deliveryType: input.deliveryType,
         paymentLabel: input.paymentLabel,
@@ -354,12 +357,13 @@ export async function placeOrder(input: {
         addressJson: input.addressJson,
         deliveryDistanceKm: quoted.deliveryDistanceKm,
         prescriptionNumber: input.prescriptionNumber ?? '',
+        codExpectedAmount: isCod ? orderTotal : null,
         productSubtotal: dec(quoted.charges.productSubtotal),
         deliveryCharge: dec(quoted.charges.deliveryCharge),
         serviceCharge: dec(quoted.charges.serviceCharge),
         bfpCharge: dec(quoted.charges.bfpCharge),
         discount: dec(quoted.charges.discount),
-        total: dec(quoted.charges.total),
+        total: orderTotal,
         items: {
           create: quoted.lines.map((line) => ({
             productId: line.product.id,
@@ -449,10 +453,74 @@ export async function placeOrder(input: {
   return order
 }
 
+export type BuyAgainLine = {
+  sku: string
+  name: string
+  quantity: number
+  productId?: string
+  storeId?: string
+  price?: number
+  previousPrice?: number
+  stock?: number
+  rxRequired?: boolean
+  available: boolean
+  reason: string | null
+}
+
+async function evaluateBuyAgainLine(input: {
+  targetStoreId: string
+  sku: string
+  name: string
+  quantity: number
+  previousUnitPrice: number
+}): Promise<BuyAgainLine> {
+  const product = await prisma.product.findFirst({
+    where: {
+      storeId: input.targetStoreId,
+      sku: input.sku,
+      held: false,
+      onlineSale: true,
+      published: true,
+    },
+  })
+  if (!product) {
+    return {
+      sku: input.sku,
+      name: input.name,
+      quantity: input.quantity,
+      previousPrice: input.previousUnitPrice,
+      available: false,
+      reason: 'Not available at this store',
+    }
+  }
+  const expired = isExpired(product.expiry)
+  const enough = product.stock >= input.quantity
+  let reason: string | null = null
+  if (expired) reason = 'Expired / restricted'
+  else if (product.stock <= 0) reason = 'Out of stock'
+  else if (!enough) reason = 'Not enough stock'
+  else if (product.rxRequired) reason = null
+  return {
+    sku: product.sku,
+    name: product.name,
+    quantity: input.quantity,
+    productId: product.id,
+    storeId: product.storeId,
+    price: money(product.price),
+    previousPrice: input.previousUnitPrice,
+    stock: product.stock,
+    rxRequired: product.rxRequired,
+    available: !expired && enough,
+    reason,
+  }
+}
+
 export async function recheckBuyAgain(input: {
   customerId: string
   orderNumber: string
   storeId?: string
+  /** When set, only recheck this SKU (individual product buy again). */
+  sku?: string
 }) {
   const order = await prisma.order.findFirst({
     where: { number: input.orderNumber, customerId: input.customerId },
@@ -460,44 +528,34 @@ export async function recheckBuyAgain(input: {
   })
   if (!order) throw new HttpError(404, 'Order not found')
   const targetStoreId = input.storeId || order.storeId
-  const lines = []
-  for (const item of order.items) {
-    const product = await prisma.product.findFirst({
-      where: {
-        storeId: targetStoreId,
-        sku: item.sku,
-        held: false,
-        onlineSale: true,
-      },
-      include: { store: true },
-    })
-    if (!product) {
-      lines.push({
+  const targetStore =
+    targetStoreId === order.storeId
+      ? order.store
+      : await prisma.store.findUnique({ where: { id: targetStoreId } })
+  const items = input.sku
+    ? order.items.filter((item) => item.sku === input.sku)
+    : order.items
+  if (input.sku && items.length === 0) {
+    throw new HttpError(404, 'That product was not on this order')
+  }
+  const lines: BuyAgainLine[] = []
+  for (const item of items) {
+    lines.push(
+      await evaluateBuyAgainLine({
+        targetStoreId,
         sku: item.sku,
         name: item.name,
         quantity: item.quantity,
-        available: false,
-        reason: 'Not available at this store',
-      })
-      continue
-    }
-    const expired = isExpired(product.expiry)
-    const enough = product.stock >= item.quantity
-    lines.push({
-      sku: item.sku,
-      name: product.name,
-      quantity: item.quantity,
-      productId: product.id,
-      storeId: product.storeId,
-      price: money(product.price),
-      previousPrice: money(item.unitPrice),
-      stock: product.stock,
-      rxRequired: product.rxRequired,
-      available: !expired && enough,
-      reason: expired ? 'Expired' : enough ? null : 'Not enough stock',
-    })
+        previousUnitPrice: money(item.unitPrice),
+      }),
+    )
   }
-  return { orderNumber: order.number, storeId: targetStoreId, lines }
+  return {
+    orderNumber: order.number,
+    storeId: targetStoreId,
+    storeName: targetStore?.name ?? order.store.name,
+    lines,
+  }
 }
 
 export function mapOrderDetail(order: {
@@ -527,6 +585,14 @@ export function mapOrderDetail(order: {
     cardBrand: string
     paidAt: Date | null
   } | null
+  codExpectedAmount?: Prisma.Decimal | null
+  codCollectedAmount?: Prisma.Decimal | null
+  codCollectedAt?: Date | null
+  codCollectionNote?: string | null
+  deliveryOtpVerifiedAt?: Date | null
+  deliveryOtpExpiresAt?: Date | null
+  deliveredAt?: Date | null
+  deliveryProofs?: Array<{ id: string; createdAt: Date }>
   items: Array<{
     name: string
     sku: string
@@ -580,7 +646,8 @@ export function mapOrderDetail(order: {
   return {
     id: order.number,
     status: order.status,
-    paymentStatus: order.paymentStatus ?? 'paid',
+    paymentStatus:
+      order.paymentStatus ?? (isCodPaymentLabel(order.paymentLabel) ? 'unpaid' : 'paid'),
     checkoutGroupId: order.checkoutGroupId ?? null,
     total: money(order.total),
     discount: money(order.discount),
@@ -591,6 +658,16 @@ export function mapOrderDetail(order: {
     cardLast4: order.paymentTransaction?.cardLast4 || null,
     cardBrand: order.paymentTransaction?.cardBrand || null,
     paidAt: order.paymentTransaction?.paidAt?.toISOString() ?? null,
+    cod: codPayload(order),
+    deliveryVerification: {
+      otpRequired: process.env.DELIVERY_OTP_REQUIRED !== '0',
+      otpVerified: Boolean(order.deliveryOtpVerifiedAt),
+      otpVerifiedAt: order.deliveryOtpVerifiedAt?.toISOString() ?? null,
+      otpPending: Boolean(order.deliveryOtpExpiresAt) && !order.deliveryOtpVerifiedAt,
+      proofRequired: process.env.DELIVERY_PROOF_REQUIRED === '1',
+      proofCount: order.deliveryProofs?.length ?? 0,
+      deliveredAt: order.deliveredAt?.toISOString() ?? null,
+    },
     addressLine: order.addressLine,
     recipientName: String(order.recipientName ?? '').trim() || null,
     recipientPhone: String(order.recipientPhone ?? '').trim() || null,

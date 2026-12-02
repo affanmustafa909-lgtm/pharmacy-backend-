@@ -12,6 +12,8 @@ import { prisma } from '../lib/prisma.js'
 import { requireAuth, requireRole } from '../middleware/auth.js'
 import { dec, money } from '../services/money.js'
 import { normalizeMobileConfig } from '../services/mobileConfig.js'
+import { listAdminCodSubmissions, reconcileCodSubmission } from '../services/codCash.js'
+import { resolveProofFile } from '../services/deliveryProof.js'
 import { notifyCustomer, notifyRiderInbox } from '../services/notifications.js'
 import { assertStatusTransition } from '../services/orderStatus.js'
 import {
@@ -23,6 +25,7 @@ import {
 } from '../services/permissions.js'
 import { recordStockMovement } from '../services/inventory.js'
 import { buildSnapshot } from '../services/snapshot.js'
+import { sendStaffMessage } from '../services/pharmacistChat.js'
 
 const uploadDir = path.resolve('uploads/products')
 fs.mkdirSync(uploadDir, { recursive: true })
@@ -119,6 +122,30 @@ function zodFail(error: unknown) {
 export const adminRouter = Router()
 adminRouter.use(requireAuth, requireRole('ADMIN', 'STAFF'))
 
+/** Staff/pharmacist reply into a patient MessageThread (admin Messages page). */
+adminRouter.post('/messages/:threadId', async (req, res, next) => {
+  try {
+    const body = z
+      .object({
+        text: z.string().trim().min(1, 'Type a message first').max(1000),
+      })
+      .parse(req.body)
+    const message = await sendStaffMessage({
+      threadId: req.params.threadId,
+      text: body.text,
+      staffName: req.user!.name,
+      actor: req.user!,
+    })
+    await writeAudit({
+      actorId: req.user!.id,
+      action: 'messages.reply',
+      detail: `Replied in thread ${req.params.threadId}`,
+    }).catch(() => undefined)
+    res.status(201).json({ message })
+  } catch (error) {
+    next(zodFail(error))
+  }
+})
 
 adminRouter.get('/snapshot', async (req, res) => {
   res.set('Cache-Control', 'no-store')
@@ -1466,8 +1493,12 @@ adminRouter.post('/orders/:number/assign-rider', async (req, res, next) => {
     if (order.deliveryType === 'pickup') {
       throw new HttpError(400, 'Pickup orders are not assigned to riders')
     }
-    if (order.status !== 'placed') {
-      throw new HttpError(400, 'Only placed delivery orders can be assigned to a rider')
+    const assignableStatuses = ['placed', 'preparing', 'out_for_delivery'] as const
+    if (!assignableStatuses.includes(order.status as (typeof assignableStatuses)[number])) {
+      throw new HttpError(
+        400,
+        'Only active delivery orders (placed, preparing, or out for delivery) can be assigned',
+      )
     }
 
     const access = await assertStoreAccess(req.user!, order.storeId, {
@@ -1496,7 +1527,7 @@ adminRouter.post('/orders/:number/assign-rider', async (req, res, next) => {
     const locked = await prisma.order.updateMany({
       where: {
         id: order.id,
-        status: 'placed',
+        status: order.status,
         riderId: previousRiderId,
       },
       data: { riderId: rider.id },
@@ -1522,7 +1553,7 @@ adminRouter.post('/orders/:number/assign-rider', async (req, res, next) => {
       riderId: rider.id,
       userId: rider.userId,
       type: 'order',
-      title: 'New delivery order',
+      title: previousRiderId ? 'Order reassigned to you' : 'New delivery order',
       body: `${order.number} at ${order.store.name} — confirm, pick up the medicine, then deliver to the customer.`,
       data: {
         orderNumber: order.number,
@@ -1531,6 +1562,28 @@ adminRouter.post('/orders/:number/assign-rider', async (req, res, next) => {
         action: 'confirm',
       },
     })
+
+    if (previousRiderId && previousRiderId !== rider.id) {
+      const previous = await prisma.rider.findUnique({
+        where: { id: previousRiderId },
+        select: { id: true, userId: true },
+      })
+      if (previous) {
+        await notifyRiderInbox({
+          riderId: previous.id,
+          userId: previous.userId,
+          type: 'order',
+          title: 'Order reassigned',
+          body: `${order.number} was reassigned to another rider.`,
+          data: {
+            orderNumber: order.number,
+            storeId: order.storeId,
+            status: order.status,
+            action: 'reassigned_away',
+          },
+        })
+      }
+    }
 
     await writeAudit({
       actorId: req.user!.id,
@@ -1542,13 +1595,283 @@ adminRouter.post('/orders/:number/assign-rider', async (req, res, next) => {
 
     res.json({
       number: order.number,
-      status: 'placed',
+      status: order.status,
       riderId: rider.id,
       riderName: rider.name,
       previousRiderId,
     })
   } catch (error) {
     next(zodFail(error))
+  }
+})
+
+function parseExceptionDetail(raw: string) {
+  const match = raw.match(/^\[rider:([^\]]+)\]\s*(.*)$/s)
+  if (!match) {
+    return { reportedRiderId: null as string | null, detail: raw }
+  }
+  return { reportedRiderId: match[1], detail: match[2] || raw }
+}
+
+/** Recent delivery exceptions reported by riders (from OrderActivity). */
+adminRouter.get('/delivery-exceptions', async (req, res, next) => {
+  try {
+    const storeId = String(req.query.storeId ?? '').trim()
+    if (storeId) await assertStoreAccess(req.user!, storeId)
+
+    const allowed = storeId ? [storeId] : await accessibleStoreIds(req.user!)
+    // null = platform ADMIN (all stores); empty array = staff with no stores.
+    if (allowed && allowed.length === 0) {
+      res.json({ exceptions: [] })
+      return
+    }
+
+    const activities = await prisma.orderActivity.findMany({
+      where: {
+        label: 'Delivery exception',
+        order: {
+          ...(allowed ? { storeId: { in: allowed } } : {}),
+        },
+      },
+      include: {
+        order: {
+          select: {
+            number: true,
+            status: true,
+            storeId: true,
+            riderId: true,
+            rider: { select: { name: true } },
+            customer: { select: { name: true, phone: true } },
+            addressLine: true,
+            activities: {
+              where: { label: 'Exception acknowledged' },
+              orderBy: { createdAt: 'desc' },
+              take: 1,
+            },
+          },
+        },
+      },
+      orderBy: { createdAt: 'desc' },
+      take: 100,
+    })
+
+    res.json({
+      exceptions: activities.map((row) => {
+        const parsed = parseExceptionDetail(row.detail)
+        const ack = row.order.activities[0]
+        return {
+          id: row.id,
+          orderNumber: row.order.number,
+          orderStatus: row.order.status,
+          storeId: row.order.storeId,
+          riderId: row.order.riderId,
+          reportedRiderId: parsed.reportedRiderId,
+          riderName: row.actor || row.order.rider?.name || '—',
+          customerName: row.order.customer.name,
+          customerPhone: row.order.customer.phone,
+          addressLine: row.order.addressLine,
+          detail: parsed.detail,
+          actor: row.actor,
+          createdAt: row.createdAt.toISOString(),
+          resolution: ack
+            ? {
+                status: 'acknowledged',
+                reason: ack.detail,
+                actor: ack.actor,
+                resolvedAt: ack.createdAt.toISOString(),
+              }
+            : null,
+        }
+      }),
+    })
+  } catch (error) {
+    next(error)
+  }
+})
+
+/**
+ * Acknowledge a delivery exception without changing order status.
+ * Uses OrderActivity (no new table). Does not mark the order delivered.
+ */
+adminRouter.post('/orders/:number/acknowledge-exception', async (req, res, next) => {
+  try {
+    const body = z
+      .object({
+        note: z.string().trim().min(3).max(500),
+        exceptionId: z.string().trim().min(1).optional(),
+      })
+      .parse(req.body)
+
+    const order = await prisma.order.findUnique({
+      where: { number: req.params.number },
+      select: { id: true, number: true, storeId: true, status: true },
+    })
+    if (!order) throw new HttpError(404, 'Order not found')
+
+    const access = await assertStoreAccess(req.user!, order.storeId, {
+      roles: ['OWNER', 'STORE_MANAGER', 'ORDER_STAFF'],
+    })
+    if (!canManageOrders(access.deskRole) && req.user!.role !== 'ADMIN') {
+      throw new HttpError(403, 'Your role cannot resolve delivery exceptions')
+    }
+
+    if (body.exceptionId) {
+      const exception = await prisma.orderActivity.findFirst({
+        where: { id: body.exceptionId, orderId: order.id, label: 'Delivery exception' },
+      })
+      if (!exception) throw new HttpError(404, 'Exception record not found for this order')
+    }
+
+    const activity = await prisma.orderActivity.create({
+      data: {
+        orderId: order.id,
+        label: 'Exception acknowledged',
+        detail: body.exceptionId
+          ? `[exception:${body.exceptionId}] ${body.note}`
+          : body.note,
+        actor: req.user!.name,
+      },
+    })
+
+    await writeAudit({
+      actorId: req.user!.id,
+      storeId: order.storeId,
+      action: 'order.exception_ack',
+      detail: `Acknowledged exception on ${order.number}`,
+      meta: { exceptionId: body.exceptionId ?? null, orderStatus: order.status },
+    }).catch(() => undefined)
+
+    res.json({
+      ok: true,
+      orderNumber: order.number,
+      orderStatus: order.status,
+      resolution: {
+        id: activity.id,
+        status: 'acknowledged',
+        reason: body.note,
+        actor: req.user!.name,
+        resolvedAt: activity.createdAt.toISOString(),
+      },
+    })
+  } catch (error) {
+    next(zodFail(error))
+  }
+})
+
+adminRouter.get('/cod/submissions', async (req, res, next) => {
+  try {
+    const storeId = String(req.query.storeId ?? '').trim()
+    if (storeId) await assertStoreAccess(req.user!, storeId)
+    const allowed = storeId ? [storeId] : await accessibleStoreIds(req.user!)
+    if (allowed && allowed.length === 0) {
+      res.json({ submissions: [] })
+      return
+    }
+    const submissions = await listAdminCodSubmissions(allowed)
+    res.json({ submissions })
+  } catch (error) {
+    next(error)
+  }
+})
+
+adminRouter.post('/cod/submissions/:id/reconcile', async (req, res, next) => {
+  try {
+    const body = z
+      .object({
+        verifiedAmount: z.number().finite().nonnegative(),
+        note: z.string().trim().max(500).optional(),
+        action: z.enum(['reconcile', 'reject']).default('reconcile'),
+      })
+      .parse(req.body)
+
+    const submission = await prisma.codCashSubmission.findUnique({
+      where: { id: req.params.id },
+      select: { storeId: true },
+    })
+    if (!submission) throw new HttpError(404, 'COD submission not found')
+
+    const access = await assertStoreAccess(req.user!, submission.storeId, {
+      roles: ['OWNER', 'STORE_MANAGER'],
+    })
+    if (req.user!.role !== 'ADMIN' && access.deskRole === 'ORDER_STAFF') {
+      throw new HttpError(403, 'Order staff cannot reconcile COD cash')
+    }
+
+    const allowed = await accessibleStoreIds(req.user!)
+    const result = await reconcileCodSubmission({
+      submissionId: req.params.id,
+      adminId: req.user!.id,
+      verifiedAmount: body.verifiedAmount,
+      note: body.note,
+      action: body.action,
+      allowedStoreIds: allowed,
+    })
+
+    await writeAudit({
+      actorId: req.user!.id,
+      storeId: submission.storeId,
+      action: 'cod.reconcile',
+      detail: `${result.reference} · ${result.status}`,
+      meta: {
+        submissionId: result.id,
+        discrepancy: result.discrepancy,
+        verifiedAmount: result.amountVerified,
+      },
+    }).catch(() => undefined)
+
+    res.json({ reconciliation: result })
+  } catch (error) {
+    next(zodFail(error))
+  }
+})
+
+adminRouter.get('/orders/:number/delivery-proofs', async (req, res, next) => {
+  try {
+    const order = await prisma.order.findUnique({
+      where: { number: req.params.number },
+      include: {
+        deliveryProofs: {
+          orderBy: { createdAt: 'desc' },
+          include: { rider: { select: { id: true, name: true } } },
+        },
+      },
+    })
+    if (!order) throw new HttpError(404, 'Order not found')
+    await assertStoreAccess(req.user!, order.storeId)
+    res.json({
+      orderNumber: order.number,
+      proofs: order.deliveryProofs.map((proof) => ({
+        id: proof.id,
+        riderId: proof.riderId,
+        riderName: proof.rider.name,
+        mimeType: proof.mimeType,
+        byteSize: proof.byteSize,
+        createdAt: proof.createdAt.toISOString(),
+      })),
+    })
+  } catch (error) {
+    next(error)
+  }
+})
+
+adminRouter.get('/orders/:number/delivery-proofs/:proofId', async (req, res, next) => {
+  try {
+    const order = await prisma.order.findUnique({
+      where: { number: req.params.number },
+      select: { id: true, storeId: true },
+    })
+    if (!order) throw new HttpError(404, 'Order not found')
+    await assertStoreAccess(req.user!, order.storeId)
+    const proof = await prisma.deliveryProof.findFirst({
+      where: { id: req.params.proofId, orderId: order.id },
+    })
+    if (!proof) throw new HttpError(404, 'Proof not found')
+    const fullPath = await resolveProofFile(proof.storageKey)
+    res.setHeader('Cache-Control', 'private, no-store')
+    res.type(proof.mimeType)
+    res.sendFile(fullPath)
+  } catch (error) {
+    next(error)
   }
 })
 

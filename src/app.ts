@@ -15,11 +15,14 @@ import { notificationRouter } from './routes/notifications.js'
 import { prescriptionRouter } from './routes/prescriptions.js'
 import { reminderRouter } from './routes/reminders.js'
 import { reportRouter } from './routes/reports.js'
+import { reviewsRouter } from './routes/reviews.js'
 import { riderRouter } from './routes/rider.js'
 import { teamRouter } from './routes/team.js'
 import { stockRouter } from './routes/stock.js'
 import { purchasingRouter } from './routes/purchasing.js'
 import { adminPaymentRouter, paymentRouter } from './routes/payments.js'
+import { pharmacistChatRouter } from './routes/pharmacistChat.js'
+import { aiRouter } from './routes/ai.js'
 export function createApp() {
   const app = express()
   app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }))
@@ -31,6 +34,10 @@ export function createApp() {
     res.setHeader('X-Robots-Tag', 'noindex')
     next()
   })
+  // Delivery proofs live under private/ and are only streamed via authenticated routes.
+  app.use('/uploads/delivery-proofs', (_req, res) => {
+    res.status(403).json({ message: 'Delivery proofs require an authenticated download route' })
+  })
   app.use('/uploads', express.static(path.resolve('uploads'), { index: false, dotfiles: 'deny' }))
   app.get('/health', (_req, res) => {
     res.json({ ok: true })
@@ -39,6 +46,9 @@ export function createApp() {
   app.use('/catalog', catalogRouter)
   app.use('/orders', customerOrderRouter)
   app.use('/payments', paymentRouter)
+  app.use('/reviews', reviewsRouter)
+  app.use('/messages', pharmacistChatRouter)
+  app.use('/ai', aiRouter)
   app.use('/admin/orders', adminOrderRouter)
   app.use('/admin/payments', adminPaymentRouter)
   app.use('/addresses', addressRouter)

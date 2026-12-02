@@ -3,11 +3,30 @@ import { z } from 'zod'
 import { HttpError } from '../lib/http.js'
 import { prisma } from '../lib/prisma.js'
 import { requireAuth, requireRole } from '../middleware/auth.js'
+import multer from 'multer'
+import { amountsMatch, isCodPaymentLabel } from '../services/cod.js'
+import {
+  createCodCashSubmission,
+  listRiderCodWallet,
+  listRiderSubmissions,
+} from '../services/codCash.js'
+import { assertOtpReadyForDelivery, issueDeliveryOtp, verifyDeliveryOtp } from '../services/deliveryOtp.js'
+import {
+  assertProofReadyForDelivery,
+  resolveProofFile,
+  saveDeliveryProof,
+} from '../services/deliveryProof.js'
 import { assertStatusTransition } from '../services/orderStatus.js'
 import { mapOrderDetail } from '../services/orders.js'
 import { notifyCustomer } from '../services/notifications.js'
 import { listOrderMessages, postOrderMessage } from '../services/orderMessages.js'
+import { dec, money } from '../services/money.js'
 import { loadRiderOrder, requireRiderForUser } from '../services/riders.js'
+
+const proofUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 },
+})
 
 export const riderRouter = Router()
 
@@ -176,9 +195,21 @@ async function advanceRiderOrder(
 
   assertStatusTransition(order.deliveryType, order.status, nextStatus)
 
-  const updated = await prisma.order.update({
-    where: { id: order.id },
+  // Optimistic lock: reject if admin (or another client) already changed status.
+  const locked = await prisma.order.updateMany({
+    where: { id: order.id, status: order.status, riderId: rider.id },
     data: { status: nextStatus },
+  })
+  if (locked.count !== 1) {
+    throw new HttpError(
+      409,
+      'This order was updated elsewhere. Refresh and try again.',
+      'STATUS_CONFLICT',
+    )
+  }
+
+  const updated = await prisma.order.findUniqueOrThrow({
+    where: { id: order.id },
     include: { items: true, charges: true, store: true, rider: true },
   })
 
@@ -214,6 +245,71 @@ riderRouter.post('/orders/:number/confirm', async (req, res, next) => {
   }
 })
 
+/** Decline an assigned order while still `placed`. Does not cancel the customer order. */
+riderRouter.post('/orders/:number/reject', async (req, res, next) => {
+  try {
+    const rider = await resolveRider(req)
+    const body = z
+      .object({
+        reason: z.string().trim().min(3, 'Enter a rejection reason').max(300),
+      })
+      .parse(req.body)
+
+    const order = await loadRiderOrder(String(req.params.number), rider.id)
+
+    if (order.status !== 'placed') {
+      throw new HttpError(
+        400,
+        order.status === 'preparing'
+          ? 'This order was already confirmed and cannot be declined'
+          : 'Only placed orders can be declined',
+      )
+    }
+
+    if (order.storeId !== rider.storeId) {
+      throw new HttpError(403, 'This order belongs to a different pharmacy')
+    }
+
+    const cleared = await prisma.order.updateMany({
+      where: { id: order.id, status: 'placed', riderId: rider.id },
+      data: { riderId: null },
+    })
+    if (cleared.count !== 1) {
+      throw new HttpError(
+        409,
+        'This order was updated elsewhere. Refresh and try again.',
+        'STATUS_CONFLICT',
+      )
+    }
+
+    await prisma.orderActivity.create({
+      data: {
+        orderId: order.id,
+        label: 'Rider declined assignment',
+        detail: body.reason,
+        actor: rider.name,
+      },
+    })
+
+    await prisma.notice.create({
+      data: {
+        title: 'Delivery unassigned',
+        body: `${order.number} was declined by ${rider.name}. Assign another rider.`,
+        at: 'Just now',
+        page: 'orders',
+      },
+    }).catch(() => undefined)
+
+    const updated = await prisma.order.findUniqueOrThrow({
+      where: { id: order.id },
+      include: { items: true, charges: true, store: true, rider: true },
+    })
+    res.json(mapOrderDetail(updated))
+  } catch (error) {
+    next(error instanceof z.ZodError ? new HttpError(400, error.issues[0]?.message || 'Enter a rejection reason') : error)
+  }
+})
+
 riderRouter.post('/orders/:number/pickup', async (req, res, next) => {
   try {
     const updated = await advanceRiderOrder(
@@ -231,15 +327,374 @@ riderRouter.post('/orders/:number/pickup', async (req, res, next) => {
   }
 })
 
+const EXCEPTION_REASONS = [
+  'customer_unavailable',
+  'incorrect_address',
+  'customer_not_answering',
+  'customer_refused',
+  'order_damaged',
+  'cannot_reach_destination',
+  'other',
+] as const
+
+const EXCEPTION_COOLDOWN_MS = 5 * 60 * 1000
+
+/** Report a delivery exception without marking the order delivered. */
+riderRouter.post('/orders/:number/exception', async (req, res, next) => {
+  try {
+    const rider = await resolveRider(req)
+    const body = z
+      .object({
+        reason: z.enum(EXCEPTION_REASONS),
+        note: z.string().trim().max(500).optional(),
+      })
+      .parse(req.body)
+
+    const order = await loadRiderOrder(String(req.params.number), rider.id)
+    if (order.storeId !== rider.storeId) {
+      throw new HttpError(403, 'This order belongs to a different pharmacy')
+    }
+    if (order.status === 'delivered' || order.status === 'collected' || order.status === 'cancelled') {
+      throw new HttpError(400, 'This order is already closed and cannot take a delivery exception')
+    }
+    if (order.status !== 'preparing' && order.status !== 'out_for_delivery') {
+      throw new HttpError(400, 'Report an exception after you confirm the assignment')
+    }
+
+    const recent = await prisma.orderActivity.findFirst({
+      where: {
+        orderId: order.id,
+        label: 'Delivery exception',
+        actor: rider.name,
+        createdAt: { gte: new Date(Date.now() - EXCEPTION_COOLDOWN_MS) },
+      },
+      orderBy: { createdAt: 'desc' },
+    })
+    if (recent) {
+      throw new HttpError(
+        409,
+        'An exception was already reported for this order. Wait a few minutes or contact admin.',
+        'EXCEPTION_COOLDOWN',
+      )
+    }
+
+    const reasonLabel = body.reason.replaceAll('_', ' ')
+    const humanDetail = body.note?.trim()
+      ? `${reasonLabel}: ${body.note.trim()}`
+      : reasonLabel
+    // Prefix embeds reporting rider id so admin history stays accurate after reassignment.
+    const detail = `[rider:${rider.id}] ${humanDetail}`
+
+    await prisma.orderActivity.create({
+      data: {
+        orderId: order.id,
+        label: 'Delivery exception',
+        detail,
+        actor: rider.name,
+      },
+    })
+
+    await prisma.notice
+      .create({
+        data: {
+          title: `Delivery exception · ${order.number}`,
+          body: `${rider.name}: ${humanDetail}`,
+          at: 'Just now',
+          page: 'riders',
+        },
+      })
+      .catch(() => undefined)
+
+    // Customer payload stays high-level — no internal reason codes.
+    await notifyCustomer({
+      customerId: order.customerId,
+      type: 'order',
+      title: 'Delivery update',
+      body: `${order.number}: your rider reported a delivery issue. The pharmacy is reviewing it.`,
+      data: { orderNumber: order.number, status: order.status, kind: 'delivery_exception' },
+    }).catch(() => undefined)
+
+    const refreshed = await loadRiderOrder(order.number, rider.id)
+    res.json(mapOrderDetail(refreshed))
+  } catch (error) {
+    next(
+      error instanceof z.ZodError
+        ? new HttpError(400, error.issues[0]?.message || 'Choose a valid exception reason')
+        : error,
+    )
+  }
+})
+
 riderRouter.post('/orders/:number/deliver', async (req, res, next) => {
   try {
-    const updated = await advanceRiderOrder(req, 'delivered', 'Delivered to customer', {
-      title: 'Delivered',
-      body: (number) => `${number} was delivered. Thanks for ordering with Hera.`,
-    })
+    const rider = await resolveRider(req)
+    const body = z
+      .object({
+        collectedAmount: z.number().finite().nonnegative().optional(),
+        note: z.string().trim().max(240).optional(),
+      })
+      .parse(req.body ?? {})
+
+    const order = await loadRiderOrder(String(req.params.number), rider.id)
+    if (order.storeId !== rider.storeId) {
+      throw new HttpError(403, 'This order belongs to a different pharmacy')
+    }
+    assertStatusTransition(order.deliveryType, order.status, 'delivered')
+    assertOtpReadyForDelivery(order)
+    assertProofReadyForDelivery(order.id, order.deliveryProofs?.length ?? 0)
+
+    const isCod = isCodPaymentLabel(order.paymentLabel)
+    if (!isCod && body.collectedAmount != null) {
+      throw new HttpError(400, 'This order is already paid online — COD collection is not allowed')
+    }
+
+    const now = new Date()
+    if (isCod) {
+      if (order.codCollectedAt || order.paymentStatus === 'paid') {
+        throw new HttpError(409, 'COD for this order was already collected', 'COD_ALREADY_COLLECTED')
+      }
+      if (body.collectedAmount == null) {
+        throw new HttpError(400, 'Enter the exact COD amount collected from the customer')
+      }
+      const expected =
+        order.codExpectedAmount != null ? money(order.codExpectedAmount) : money(order.total)
+      if (!amountsMatch(expected, body.collectedAmount)) {
+        throw new HttpError(
+          400,
+          `Collected amount must equal the COD total ($${expected.toFixed(2)})`,
+        )
+      }
+
+      const locked = await prisma.order.updateMany({
+        where: {
+          id: order.id,
+          status: order.status,
+          riderId: rider.id,
+          paymentStatus: 'unpaid',
+          codCollectedAt: null,
+        },
+        data: {
+          status: 'delivered',
+          paymentStatus: 'paid',
+          deliveredAt: now,
+          codCollectedAmount: dec(body.collectedAmount),
+          codCollectedAt: now,
+          codCollectionNote: body.note ?? '',
+        },
+      })
+      if (locked.count !== 1) {
+        throw new HttpError(
+          409,
+          'This order was updated elsewhere. Refresh and try again.',
+          'STATUS_CONFLICT',
+        )
+      }
+
+      await prisma.orderActivity.create({
+        data: {
+          orderId: order.id,
+          label: 'Delivered to customer',
+          detail: rider.name,
+          actor: rider.name,
+        },
+      })
+      await prisma.orderActivity.create({
+        data: {
+          orderId: order.id,
+          label: 'COD collected',
+          detail: `$${body.collectedAmount.toFixed(2)}${body.note ? ` — ${body.note}` : ''}`,
+          actor: rider.name,
+        },
+      })
+      await notifyCustomer({
+        customerId: order.customerId,
+        type: 'order',
+        title: 'Delivered',
+        body: `${order.number} was delivered. Thanks for ordering with Hera.`,
+        data: { orderNumber: order.number, status: 'delivered' },
+      })
+    } else {
+      const locked = await prisma.order.updateMany({
+        where: { id: order.id, status: order.status, riderId: rider.id },
+        data: { status: 'delivered', deliveredAt: now },
+      })
+      if (locked.count !== 1) {
+        throw new HttpError(
+          409,
+          'This order was updated elsewhere. Refresh and try again.',
+          'STATUS_CONFLICT',
+        )
+      }
+      await prisma.orderActivity.create({
+        data: {
+          orderId: order.id,
+          label: 'Delivered to customer',
+          detail: rider.name,
+          actor: rider.name,
+        },
+      })
+      await notifyCustomer({
+        customerId: order.customerId,
+        type: 'order',
+        title: 'Delivered',
+        body: `${order.number} was delivered. Thanks for ordering with Hera.`,
+        data: { orderNumber: order.number, status: 'delivered' },
+      })
+    }
+
+    const updated = await loadRiderOrder(order.number, rider.id)
     res.json(mapOrderDetail(updated))
   } catch (error) {
+    next(
+      error instanceof z.ZodError
+        ? new HttpError(400, 'Enter a valid COD amount to complete delivery')
+        : error,
+    )
+  }
+})
+
+riderRouter.post('/orders/:number/otp/request', async (req, res, next) => {
+  try {
+    const rider = await resolveRider(req)
+    const order = await loadRiderOrder(String(req.params.number), rider.id)
+    if (order.storeId !== rider.storeId) {
+      throw new HttpError(403, 'This order belongs to a different pharmacy')
+    }
+    const result = await issueDeliveryOtp({
+      orderId: order.id,
+      orderNumber: order.number,
+      customerId: order.customerId,
+      status: order.status,
+    })
+    await prisma.orderActivity.create({
+      data: {
+        orderId: order.id,
+        label: 'Delivery OTP sent',
+        detail: 'Customer notification channel',
+        actor: rider.name,
+      },
+    })
+    // Never return the OTP code to the rider.
+    res.json(result)
+  } catch (error) {
     next(error)
+  }
+})
+
+riderRouter.post('/orders/:number/otp/verify', async (req, res, next) => {
+  try {
+    const rider = await resolveRider(req)
+    const body = z.object({ code: z.string().trim().min(4).max(12) }).parse(req.body)
+    const order = await loadRiderOrder(String(req.params.number), rider.id)
+    if (order.storeId !== rider.storeId) {
+      throw new HttpError(403, 'This order belongs to a different pharmacy')
+    }
+    const result = await verifyDeliveryOtp({ orderId: order.id, code: body.code })
+    await prisma.orderActivity.create({
+      data: {
+        orderId: order.id,
+        label: 'Delivery OTP verified',
+        detail: rider.name,
+        actor: rider.name,
+      },
+    })
+    const refreshed = await loadRiderOrder(order.number, rider.id)
+    res.json({ ...result, order: mapOrderDetail(refreshed) })
+  } catch (error) {
+    next(error instanceof z.ZodError ? new HttpError(400, 'Enter the delivery OTP') : error)
+  }
+})
+
+riderRouter.post('/orders/:number/proof', (req, res, next) => {
+  proofUpload.single('photo')(req, res, async (uploadError) => {
+    try {
+      if (uploadError) throw uploadError
+      const rider = await resolveRider(req)
+      const order = await loadRiderOrder(String(req.params.number), rider.id)
+      if (order.storeId !== rider.storeId) {
+        throw new HttpError(403, 'This order belongs to a different pharmacy')
+      }
+      if (order.status !== 'out_for_delivery' && order.status !== 'preparing') {
+        throw new HttpError(400, 'Proof can only be uploaded for an active delivery')
+      }
+      if (!req.file) throw new HttpError(400, 'Attach a delivery photo')
+      const proof = await saveDeliveryProof({
+        orderId: order.id,
+        riderId: rider.id,
+        buffer: req.file.buffer,
+        mimeType: req.file.mimetype,
+        originalName: req.file.originalname,
+      })
+      await prisma.orderActivity.create({
+        data: {
+          orderId: order.id,
+          label: 'Proof of delivery uploaded',
+          detail: proof.id,
+          actor: rider.name,
+        },
+      })
+      const refreshed = await loadRiderOrder(order.number, rider.id)
+      res.status(201).json({ proof, order: mapOrderDetail(refreshed) })
+    } catch (error) {
+      next(error)
+    }
+  })
+})
+
+riderRouter.get('/orders/:number/proof/:proofId', async (req, res, next) => {
+  try {
+    const rider = await resolveRider(req)
+    const order = await loadRiderOrder(String(req.params.number), rider.id)
+    const proof = await prisma.deliveryProof.findFirst({
+      where: { id: req.params.proofId, orderId: order.id, riderId: rider.id },
+    })
+    if (!proof) throw new HttpError(404, 'Proof not found')
+    const fullPath = await resolveProofFile(proof.storageKey)
+    res.setHeader('Cache-Control', 'private, no-store')
+    res.type(proof.mimeType)
+    res.sendFile(fullPath)
+  } catch (error) {
+    next(error)
+  }
+})
+
+riderRouter.get('/cod/wallet', async (req, res, next) => {
+  try {
+    const rider = await resolveRider(req)
+    res.json(await listRiderCodWallet(rider.id))
+  } catch (error) {
+    next(error)
+  }
+})
+
+riderRouter.get('/cod/submissions', async (req, res, next) => {
+  try {
+    const rider = await resolveRider(req)
+    res.json({ submissions: await listRiderSubmissions(rider.id) })
+  } catch (error) {
+    next(error)
+  }
+})
+
+riderRouter.post('/cod/submissions', async (req, res, next) => {
+  try {
+    const rider = await resolveRider(req)
+    if (!rider.storeId) throw new HttpError(403, 'Rider is not assigned to a pharmacy')
+    const body = z
+      .object({
+        orderNumbers: z.array(z.string().trim().min(1)).min(1).max(50),
+        note: z.string().trim().max(300).optional(),
+      })
+      .parse(req.body)
+    const submission = await createCodCashSubmission({
+      riderId: rider.id,
+      storeId: rider.storeId,
+      orderNumbers: body.orderNumbers,
+      note: body.note,
+    })
+    res.status(201).json({ submission })
+  } catch (error) {
+    next(error instanceof z.ZodError ? new HttpError(400, 'Select collected COD orders to submit') : error)
   }
 })
 
@@ -294,6 +749,127 @@ riderRouter.post('/notifications/read', async (req, res, next) => {
     }
 
     res.json({ ok: true })
+  } catch (error) {
+    next(error)
+  }
+})
+
+/** Register / refresh an FCM device token for this authenticated rider. */
+riderRouter.post('/push-token', async (req, res, next) => {
+  try {
+    const rider = await resolveRider(req)
+    const body = z
+      .object({
+        token: z.string().trim().min(20).max(4096),
+        platform: z.enum(['android', 'ios']).optional(),
+      })
+      .parse(req.body)
+
+    const platform = body.platform ?? 'android'
+    const saved = await prisma.riderDeviceToken.upsert({
+      where: { token: body.token },
+      create: {
+        riderId: rider.id,
+        token: body.token,
+        platform,
+      },
+      update: {
+        riderId: rider.id,
+        platform,
+      },
+    })
+
+    res.json({
+      ok: true,
+      id: saved.id,
+      platform: saved.platform,
+      updatedAt: saved.updatedAt.toISOString(),
+    })
+  } catch (error) {
+    next(error instanceof z.ZodError ? new HttpError(400, 'Invalid push token') : error)
+  }
+})
+
+/** Invalidate one token or all tokens for this rider (logout / refresh). */
+riderRouter.delete('/push-token', async (req, res, next) => {
+  try {
+    const rider = await resolveRider(req)
+    const body = z
+      .object({
+        token: z.string().trim().min(20).max(4096).optional(),
+        all: z.boolean().optional(),
+      })
+      .parse(req.body ?? {})
+
+    if (body.token) {
+      await prisma.riderDeviceToken.deleteMany({
+        where: { riderId: rider.id, token: body.token },
+      })
+    } else if (body.all !== false) {
+      await prisma.riderDeviceToken.deleteMany({ where: { riderId: rider.id } })
+    }
+
+    res.json({ ok: true })
+  } catch (error) {
+    next(error instanceof z.ZodError ? new HttpError(400, 'Invalid push token request') : error)
+  }
+})
+
+const locationSchema = z.object({
+  latitude: z.number().min(-90).max(90),
+  longitude: z.number().min(-180).max(180),
+})
+
+/** Live GPS ping from the rider device. */
+riderRouter.post('/location', async (req, res, next) => {
+  try {
+    const { locationFreshness } = await import('../services/locationFreshness.js')
+    const rider = await resolveRider(req)
+    const body = locationSchema.parse(req.body)
+    const now = new Date()
+    await prisma.rider.update({
+      where: { id: rider.id },
+      data: {
+        lastLat: body.latitude,
+        lastLng: body.longitude,
+        lastLocationAt: now,
+      },
+    })
+    const freshest = locationFreshness({
+      latitude: body.latitude,
+      longitude: body.longitude,
+      recordedAt: now,
+    })
+    res.json({
+      ok: true,
+      latitude: body.latitude,
+      longitude: body.longitude,
+      recordedAt: now.toISOString(),
+      freshness: freshest.freshness,
+      stale: freshest.stale,
+    })
+  } catch (error) {
+    next(error instanceof z.ZodError ? new HttpError(400, 'Valid latitude and longitude are required') : error)
+  }
+})
+
+riderRouter.get('/location', async (req, res, next) => {
+  try {
+    const { locationFreshness } = await import('../services/locationFreshness.js')
+    const rider = await resolveRider(req)
+    const freshest = locationFreshness({
+      latitude: rider.lastLat,
+      longitude: rider.lastLng,
+      recordedAt: rider.lastLocationAt,
+    })
+    res.json({
+      latitude: freshest.hasCoords ? rider.lastLat : null,
+      longitude: freshest.hasCoords ? rider.lastLng : null,
+      recordedAt: rider.lastLocationAt?.toISOString() ?? null,
+      freshness: freshest.freshness,
+      stale: freshest.stale,
+      ageMs: freshest.ageMs,
+    })
   } catch (error) {
     next(error)
   }

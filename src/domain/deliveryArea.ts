@@ -20,7 +20,7 @@ export function extractCityFromAddress(address?: string | null): string {
     .map((part) => part.trim())
     .filter(Boolean)
   if (parts.length >= 2) {
-    // e.g. "245 Park Ave, New York, NY" -> "New York"
+    // e.g. "12 Main St, Springfield, IL" -> "Springfield"
     return parts[1].replace(/\d+/g, '').trim()
   }
   return ''

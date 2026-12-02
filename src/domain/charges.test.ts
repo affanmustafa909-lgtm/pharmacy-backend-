@@ -88,22 +88,22 @@ test('distance-based delivery charges lower fees for nearby places and raise fee
 test('out-of-city delivery orders are rejected by city mismatch or exceeding city radius', () => {
   const sameCity = validateDeliveryCity({
     storeName: 'Ali Pharmacy',
-    storeCity: 'New York',
-    storeCountry: 'United States',
+    storeCity: 'Alpha',
+    storeCountry: 'Testland',
     maxDeliveryDistanceKm: 30,
-    customerCity: 'New York City',
-    customerCountry: 'United States',
+    customerCity: 'Alpha City',
+    customerCountry: 'Testland',
     distanceKm: 6.4,
   })
   assert.equal(sameCity.allowed, true)
 
   const otherCity = validateDeliveryCity({
     storeName: 'Ali Pharmacy',
-    storeCity: 'New York',
-    storeCountry: 'United States',
+    storeCity: 'Alpha',
+    storeCountry: 'Testland',
     maxDeliveryDistanceKm: 30,
-    customerCity: 'Boston',
-    customerCountry: 'United States',
+    customerCity: 'Beta',
+    customerCountry: 'Testland',
     distanceKm: 12,
   })
   assert.equal(otherCity.allowed, false)
@@ -111,11 +111,11 @@ test('out-of-city delivery orders are rejected by city mismatch or exceeding cit
 
   const tooFar = validateDeliveryCity({
     storeName: 'Ali Pharmacy',
-    storeCity: 'New York',
-    storeCountry: 'United States',
+    storeCity: 'Alpha',
+    storeCountry: 'Testland',
     maxDeliveryDistanceKm: 30,
-    customerCity: 'New York',
-    customerCountry: 'United States',
+    customerCity: 'Alpha',
+    customerCountry: 'Testland',
     distanceKm: 42.5,
   })
   assert.equal(tooFar.allowed, false)

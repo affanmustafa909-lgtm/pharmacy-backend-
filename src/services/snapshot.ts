@@ -2,6 +2,7 @@ import type { AuthUser } from '../lib/auth.js'
 import { isExpired, parseExpiry } from '../lib/expiry.js'
 import { prisma } from '../lib/prisma.js'
 import { accessibleStoreIds, loadStoreAccess } from './permissions.js'
+import { staffThreadWhere } from './pharmacistChat.js'
 import { normalizeMobileConfig } from './mobileConfig.js'
 import { money } from './money.js'
 import { DEFAULT_MAX_DELIVERY_DISTANCE_KM, resolveStoreCity } from '../domain/deliveryArea.js'
@@ -59,6 +60,7 @@ export async function buildSnapshot(actor: AuthUser) {
   const storeWhere = allowedIds ? { id: { in: allowedIds.length ? allowedIds : ['__none__'] } } : {}
   const storeFilter = allowedIds ? { storeId: { in: allowedIds.length ? allowedIds : ['__none__'] } } : {}
   const primaryAccess = access[0]
+  const threadWhere = await staffThreadWhere(actor)
   const [stores, products, orders, prescriptions, customers, reminders, campaigns, history, threads, notices, payouts, setting, promos, batches] =
     await Promise.all([
       prisma.store.findMany({
@@ -96,7 +98,10 @@ export async function buildSnapshot(actor: AuthUser) {
       prisma.reminder.findMany({ orderBy: { medicine: 'asc' } }),
       prisma.campaign.findMany(),
       prisma.careEvent.findMany({ orderBy: { createdAt: 'desc' }, take: 20 }),
-      prisma.messageThread.findMany({ include: { customer: true, messages: { orderBy: { createdAt: 'asc' } } } }),
+      prisma.messageThread.findMany({
+        where: threadWhere,
+        include: { customer: true, store: true, messages: { orderBy: { createdAt: 'asc' } } },
+      }),
       prisma.notice.findMany({ orderBy: { createdAt: 'desc' }, take: 20 }),
       prisma.payout.findMany({ orderBy: { createdAt: 'desc' }, take: 20 }),
       prisma.setting.findUnique({ where: { id: 'default' } }),
@@ -448,6 +453,8 @@ export async function buildSnapshot(actor: AuthUser) {
     threads: threads.map((thread) => ({
       id: thread.id,
       customerId: thread.customerId,
+      storeId: thread.storeId,
+      storeName: thread.store?.name ?? null,
       name: thread.customer.name,
       online: thread.online,
       unread: thread.unread,

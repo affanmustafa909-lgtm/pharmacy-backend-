@@ -77,6 +77,18 @@ enum PaymentStatus {
   partially_refunded
 }
 
+enum CodSubmissionStatus {
+  pending
+  reconciled
+  rejected
+}
+
+enum CodReconciliationStatus {
+  matched
+  discrepancy
+  rejected
+}
+
 enum PaymentTxnStatus {
   pending
   processing
@@ -118,42 +130,46 @@ enum TransferStatus {
 }
 
 model User {
-  id                   String                 @id @default(cuid())
-  email                String                 @unique
-  passwordHash         String
-  name                 String
-  phone                String                 @default("")
-  city                 String                 @default("")
-  dateOfBirth          String                 @default("")
-  gender               String                 @default("")
-  allergies            String                 @default("")
-  profilePhoto         String?
-  role                 Role
-  deskRole             DeskRole               @default(ORDER_STAFF)
-  storeId              String?
-  store                Store?                 @relation("StaffStore", fields: [storeId], references: [id])
-  canChangePrice       Boolean                @default(false)
-  canRefund            Boolean                @default(false)
-  passwordResetToken   String?
-  passwordResetExpires DateTime?
-  createdAt            DateTime               @default(now())
-  orders               Order[]
-  threads              MessageThread[]
-  addresses            CustomerAddress[]
-  favorites            CustomerFavorite[]
-  checkoutGroups       CheckoutGroup[]
-  paymentTransactions  PaymentTransaction[]
-  stockAlerts          StockAlert[]
-  notifications        CustomerNotification[]
-  assignments          StoreAssignment[]
-  invitesSent          StaffInvite[]          @relation("InviteSender")
-  audits               AuditLog[]
-  stockMovements       StockMovement[]
-  reviewedRx           Prescription[]         @relation("RxReviewer")
-  managedStores        Store[]                @relation("StoreManager")
-  pharmacistStores     Store[]                @relation("StorePharmacistUser")
-  riderProfile         Rider?
-  riderNotifications   RiderNotification[]
+  id                      String                 @id @default(cuid())
+  email                   String                 @unique
+  passwordHash            String
+  name                    String
+  phone                   String                 @default("")
+  city                    String                 @default("")
+  dateOfBirth             String                 @default("")
+  gender                  String                 @default("")
+  allergies               String                 @default("")
+  profilePhoto            String?
+  role                    Role
+  deskRole                DeskRole               @default(ORDER_STAFF)
+  storeId                 String?
+  store                   Store?                 @relation("StaffStore", fields: [storeId], references: [id])
+  canChangePrice          Boolean                @default(false)
+  canRefund               Boolean                @default(false)
+  passwordResetToken      String?
+  passwordResetExpires    DateTime?
+  /** When false, reorder/refill reminder scheduler skips this customer. */
+  reorderRemindersEnabled Boolean                @default(true)
+  createdAt               DateTime               @default(now())
+  orders                  Order[]
+  threads                 MessageThread[]
+  addresses               CustomerAddress[]
+  favorites               CustomerFavorite[]
+  checkoutGroups          CheckoutGroup[]
+  paymentTransactions     PaymentTransaction[]
+  stockAlerts             StockAlert[]
+  notifications           CustomerNotification[]
+  assignments             StoreAssignment[]
+  invitesSent             StaffInvite[]          @relation("InviteSender")
+  audits                  AuditLog[]
+  stockMovements          StockMovement[]
+  reviewedRx              Prescription[]         @relation("RxReviewer")
+  managedStores           Store[]                @relation("StoreManager")
+  pharmacistStores        Store[]                @relation("StorePharmacistUser")
+  riderProfile            Rider?
+  riderNotifications      RiderNotification[]
+  storeReviews            StoreReview[]
+  codReconciliations      CodReconciliation[]
 }
 
 model CheckoutGroup {
@@ -325,6 +341,9 @@ model Store {
   stockMovements   StockMovement[]
   deliveryOptions  StoreDeliveryOption[]
   audits           AuditLog[]
+  storeReviews     StoreReview[]
+  messageThreads   MessageThread[]
+  codSubmissions   CodCashSubmission[]
 }
 
 model StoreDeliveryOption {
@@ -367,6 +386,9 @@ model Rider {
   createdAt            DateTime             @default(now())
   orders               Order[]
   notifications        RiderNotification[]
+  deviceTokens         RiderDeviceToken[]
+  codSubmissions       CodCashSubmission[]
+  deliveryProofs       DeliveryProof[]
 
   @@index([storeId, active])
   @@index([storeId, isPrimary])
@@ -389,6 +411,19 @@ model RiderNotification {
   @@index([riderId, createdAt])
   @@index([riderId, read])
   @@index([userId, createdAt])
+}
+
+/** FCM registration tokens for the Rider Android/iOS apps. */
+model RiderDeviceToken {
+  id        String   @id @default(cuid())
+  riderId   String
+  rider     Rider    @relation(fields: [riderId], references: [id], onDelete: Cascade)
+  token     String   @unique
+  platform  String   @default("android")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([riderId])
 }
 
 model Product {
@@ -534,6 +569,13 @@ model Order {
   codCollectedAmount   Decimal?            @db.Decimal(12, 2)
   codCollectedAt       DateTime?
   codCollectionNote    String              @default("")
+  /** SHA-256 hash of delivery OTP (never store plaintext). */
+  deliveryOtpHash      String?
+  deliveryOtpExpiresAt DateTime?
+  deliveryOtpAttempts  Int                 @default(0)
+  deliveryOtpVerifiedAt DateTime?
+  deliveryOtpSentAt    DateTime?
+  deliveredAt          DateTime?
   productSubtotal      Decimal             @db.Decimal(12, 2)
   deliveryCharge       Decimal             @db.Decimal(12, 2)
   serviceCharge        Decimal             @db.Decimal(12, 2)
@@ -545,6 +587,9 @@ model Order {
   charges              OrderCharge[]
   activities           OrderActivity[]
   messages             OrderMessage[]
+  storeReview          StoreReview?
+  codSubmissionItem    CodCashSubmissionItem?
+  deliveryProofs       DeliveryProof[]
 
   @@index([storeId, createdAt])
   @@index([customerId])
@@ -553,6 +598,89 @@ model Order {
   @@index([riderId, status])
   @@index([status])
   @@index([paymentStatus])
+}
+
+/** Rider cash bag handover of already-collected COD orders. */
+model CodCashSubmission {
+  id             String               @id @default(cuid())
+  reference      String               @unique
+  riderId        String
+  rider          Rider                @relation(fields: [riderId], references: [id], onDelete: Restrict)
+  storeId        String
+  store          Store                @relation(fields: [storeId], references: [id], onDelete: Restrict)
+  /** Backend-computed sum of included collection amounts. */
+  amount         Decimal              @db.Decimal(12, 2)
+  status         CodSubmissionStatus  @default(pending)
+  note           String               @default("")
+  createdAt      DateTime             @default(now())
+  items          CodCashSubmissionItem[]
+  reconciliation CodReconciliation?
+
+  @@index([riderId, createdAt])
+  @@index([storeId, status, createdAt])
+}
+
+model CodCashSubmissionItem {
+  id               String            @id @default(cuid())
+  submissionId     String
+  submission       CodCashSubmission @relation(fields: [submissionId], references: [id], onDelete: Cascade)
+  orderId          String            @unique
+  order            Order             @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  /** Snapshot of order.codCollectedAmount at submission time. */
+  collectedAmount  Decimal           @db.Decimal(12, 2)
+  orderNumber      String
+  createdAt        DateTime          @default(now())
+
+  @@index([submissionId])
+}
+
+model CodReconciliation {
+  id              String                   @id @default(cuid())
+  submissionId    String                   @unique
+  submission      CodCashSubmission        @relation(fields: [submissionId], references: [id], onDelete: Restrict)
+  adminId         String
+  admin           User                     @relation(fields: [adminId], references: [id], onDelete: Restrict)
+  verifiedAmount  Decimal                  @db.Decimal(12, 2)
+  discrepancy     Decimal                  @db.Decimal(12, 2)
+  status          CodReconciliationStatus
+  note            String                   @default("")
+  createdAt       DateTime                 @default(now())
+
+  @@index([adminId, createdAt])
+}
+
+/** Private delivery photo proof (served only via authenticated endpoints). */
+model DeliveryProof {
+  id        String   @id @default(cuid())
+  orderId   String
+  order     Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  riderId   String
+  rider     Rider    @relation(fields: [riderId], references: [id], onDelete: Restrict)
+  /** Relative path under private/delivery-proofs — never a public URL. */
+  storageKey String
+  mimeType  String   @default("image/jpeg")
+  byteSize  Int      @default(0)
+  createdAt DateTime @default(now())
+
+  @@index([orderId, createdAt])
+  @@index([riderId, createdAt])
+}
+
+model StoreReview {
+  id         String   @id @default(cuid())
+  orderId    String   @unique
+  order      Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  storeId    String
+  store      Store    @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  customerId String
+  customer   User     @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  rating     Int
+  comment    String
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@index([storeId, createdAt])
+  @@index([customerId, createdAt])
 }
 
 model OrderMessage {
@@ -671,19 +799,27 @@ model CustomerNotification {
 }
 
 model Reminder {
-  id           String    @id @default(cuid())
-  customerId   String?
-  customerName String
-  medicine     String
-  time         String
-  frequency    String
-  enabled      Boolean   @default(true)
-  adherence    Int       @default(0)
-  productId    String?
-  orderNumber  String?
-  snoozedUntil DateTime?
-  createdAt    DateTime  @default(now())
-  updatedAt    DateTime  @default(now()) @updatedAt
+  id             String    @id @default(cuid())
+  customerId     String?
+  customerName   String
+  medicine       String
+  time           String
+  frequency      String
+  enabled        Boolean   @default(true)
+  adherence      Int       @default(0)
+  productId      String?
+  orderNumber    String?
+  snoozedUntil   DateTime?
+  /** dose = daily medicine reminder; reorder = buy-again / refill schedule */
+  kind           String    @default("dose")
+  intervalDays   Int       @default(0)
+  nextFireAt     DateTime?
+  lastNotifiedAt DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @default(now()) @updatedAt
+
+  @@index([enabled, nextFireAt])
+  @@index([customerId, productId, orderNumber])
 }
 
 model AuditLog {
@@ -721,9 +857,15 @@ model MessageThread {
   id         String    @id @default(cuid())
   customerId String
   customer   User      @relation(fields: [customerId], references: [id])
+  /** Null = legacy MOB-06 global pharmacist consultation thread. */
+  storeId    String?
+  store      Store?    @relation(fields: [storeId], references: [id], onDelete: SetNull)
   online     Boolean   @default(false)
   unread     Int       @default(0)
   messages   Message[]
+
+  @@unique([customerId, storeId])
+  @@index([storeId])
 }
 
 model Message {
