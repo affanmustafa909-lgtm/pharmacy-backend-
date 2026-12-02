@@ -140,6 +140,8 @@ model User {
   gender                  String                 @default("")
   allergies               String                 @default("")
   profilePhoto            String?
+  /** When true, customer cannot sign in or place orders. */
+  blocked                 Boolean                @default(false)
   role                    Role
   deskRole                DeskRole               @default(ORDER_STAFF)
   storeId                 String?
