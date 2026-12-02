@@ -283,6 +283,12 @@ export async function buildSnapshot(actor: AuthUser) {
       cancelReason: order.cancelReason,
       refundReason: order.refundReason,
       refundAmount: money(order.refundAmount),
+      codExpectedAmount:
+        order.codExpectedAmount != null ? money(order.codExpectedAmount) : null,
+      codCollectedAmount:
+        order.codCollectedAmount != null ? money(order.codCollectedAmount) : null,
+      codCollectedAt: order.codCollectedAt?.toISOString() ?? null,
+      codCollectionNote: order.codCollectionNote || '',
       createdAt: order.createdAt.toISOString(),
       productSubtotal: money(order.productSubtotal),
       deliveryCharge: money(order.deliveryCharge),

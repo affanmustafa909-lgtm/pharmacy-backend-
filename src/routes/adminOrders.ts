@@ -21,8 +21,10 @@ adminOrderRouter.get('/', async (_req: Request, res: Response, next: NextFunctio
           },
         },
         store: true,
+        rider: true,
         items: true,
         charges: true,
+        activities: { orderBy: { createdAt: 'asc' } },
       },
       orderBy: {
         createdAt: 'desc',
@@ -36,17 +38,32 @@ adminOrderRouter.get('/', async (_req: Request, res: Response, next: NextFunctio
         number: order.number,
         customer: order.customer,
         storeName: order.store.name,
+        riderId: order.riderId,
+        riderName: order.rider?.name ?? null,
         status: order.status,
         paymentStatus: order.paymentStatus,
         deliveryType: order.deliveryType,
         paymentLabel: order.paymentLabel,
         addressLine: order.addressLine,
         total: money(order.total),
+        codExpectedAmount:
+          order.codExpectedAmount != null ? money(order.codExpectedAmount) : null,
+        codCollectedAmount:
+          order.codCollectedAmount != null ? money(order.codCollectedAmount) : null,
+        codCollectedAt: order.codCollectedAt?.toISOString() ?? null,
+        codCollectionNote: order.codCollectionNote || '',
         itemCount: order.items.reduce(
           (sum, item) => sum + item.quantity,
           0,
         ),
         items: order.items,
+        activities: order.activities.map((activity) => ({
+          id: activity.id,
+          label: activity.label,
+          detail: activity.detail,
+          actor: activity.actor,
+          createdAt: activity.createdAt.toISOString(),
+        })),
         createdAt: order.createdAt.toISOString(),
       })),
     })

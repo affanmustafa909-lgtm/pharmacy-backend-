@@ -12,7 +12,7 @@ import { prisma } from '../lib/prisma.js'
 import { requireAuth, requireRole } from '../middleware/auth.js'
 import { dec, money } from '../services/money.js'
 import { normalizeMobileConfig } from '../services/mobileConfig.js'
-import { notifyCustomer } from '../services/notifications.js'
+import { notifyCustomer, notifyRiderInbox } from '../services/notifications.js'
 import { assertStatusTransition } from '../services/orderStatus.js'
 import {
   accessibleStoreIds,
@@ -118,6 +118,7 @@ function zodFail(error: unknown) {
 
 export const adminRouter = Router()
 adminRouter.use(requireAuth, requireRole('ADMIN', 'STAFF'))
+
 
 adminRouter.get('/snapshot', async (req, res) => {
   res.set('Cache-Control', 'no-store')
@@ -810,27 +811,92 @@ adminRouter.delete('/charge-rules/:id', async (req, res, next) => {
   }
 })
 
+async function mapRidersWithAssignments<
+  T extends {
+    id: string
+    store?: { id: string; name: string } | null
+    user?: { email?: string | null; phone?: string | null } | null
+  },
+>(riders: T[]) {
+  const ids = riders.map((rider) => rider.id)
+  const openOrders =
+    ids.length === 0
+      ? []
+      : await prisma.order.findMany({
+          where: {
+            riderId: { in: ids },
+            deliveryType: { not: 'pickup' },
+            status: { in: ['placed', 'preparing', 'out_for_delivery'] },
+          },
+          select: {
+            number: true,
+            status: true,
+            riderId: true,
+            addressLine: true,
+            createdAt: true,
+          },
+          orderBy: { createdAt: 'desc' },
+        })
+
+  const currentByRider = new Map<
+    string,
+    { number: string; status: string; addressLine: string }
+  >()
+  for (const order of openOrders) {
+    if (!order.riderId || currentByRider.has(order.riderId)) continue
+    currentByRider.set(order.riderId, {
+      number: order.number,
+      status: order.status,
+      addressLine: order.addressLine,
+    })
+  }
+
+  return riders.map((rider) => {
+    const current = currentByRider.get(rider.id) ?? null
+    return {
+      ...rider,
+      email: rider.user?.email ?? '',
+      preferredStoreName: rider.store?.name ?? null,
+      storeName: rider.store?.name ?? null,
+      currentOrderNumber: current?.number ?? null,
+      currentOrderStatus: current?.status ?? null,
+      currentOrderAddress: current?.addressLine ?? null,
+      isDelivering: Boolean(
+        current && (current.status === 'preparing' || current.status === 'out_for_delivery'),
+      ),
+    }
+  })
+}
+
 adminRouter.get('/riders', async (req, res, next) => {
   try {
     const storeId = String(req.query.storeId ?? '')
     const pendingOnly = String(req.query.pending ?? '') === '1'
+    const statusRaw = String(req.query.status ?? '').trim().toLowerCase()
+    const statusFilter =
+      statusRaw === 'pending' || statusRaw === 'approved' || statusRaw === 'rejected' || statusRaw === 'all'
+        ? statusRaw
+        : pendingOnly
+          ? 'pending'
+          : ''
 
-    if (pendingOnly) {
+    /** Application inbox / directory: filter by approval status (optionally scoped to a store). */
+    if (statusFilter) {
+      if (storeId) await assertStoreAccess(req.user!, storeId)
+
       const riders = await prisma.rider.findMany({
-        where: { approvalStatus: 'pending' },
+        where: {
+          ...(statusFilter === 'all' ? {} : { approvalStatus: statusFilter }),
+          ...(storeId ? { storeId } : {}),
+        },
         include: {
           store: { select: { id: true, name: true } },
           user: { select: { id: true, email: true, phone: true } },
         },
-        orderBy: { createdAt: 'desc' },
+        orderBy: [{ createdAt: 'desc' }],
       })
-      res.json({
-        riders: riders.map((rider) => ({
-          ...rider,
-          email: rider.user?.email ?? '',
-          preferredStoreName: rider.store?.name ?? null,
-        })),
-      })
+
+      res.json({ riders: await mapRidersWithAssignments(riders) })
       return
     }
 
@@ -840,14 +906,97 @@ adminRouter.get('/riders', async (req, res, next) => {
 
     const riders = await prisma.rider.findMany({
       where: { storeId },
-      include: { user: { select: { email: true } } },
+      include: {
+        store: { select: { id: true, name: true } },
+        user: { select: { email: true, phone: true } },
+      },
       orderBy: [{ active: 'desc' }, { name: 'asc' }],
     })
 
+    res.json({ riders: await mapRidersWithAssignments(riders) })
+  } catch (error) {
+    next(error)
+  }
+})
+
+adminRouter.get('/riders/:id', async (req, res, next) => {
+  try {
+    const rider = await prisma.rider.findUnique({
+      where: { id: req.params.id },
+      include: {
+        store: { select: { id: true, name: true, address: true } },
+        user: { select: { id: true, email: true, phone: true } },
+      },
+    })
+    if (!rider) throw new HttpError(404, 'Rider not found')
+    if (rider.storeId) {
+      await assertStoreAccess(req.user!, rider.storeId)
+    } else if (req.user!.role !== 'ADMIN') {
+      throw new HttpError(403, 'Only an admin can view unassigned rider applications')
+    }
+
+    const orders = await prisma.order.findMany({
+      where: { riderId: rider.id },
+      orderBy: { createdAt: 'desc' },
+      take: 75,
+      select: {
+        number: true,
+        status: true,
+        total: true,
+        paymentLabel: true,
+        paymentStatus: true,
+        addressLine: true,
+        deliveryType: true,
+        createdAt: true,
+        codExpectedAmount: true,
+        codCollectedAmount: true,
+        codCollectedAt: true,
+        codCollectionNote: true,
+        customer: { select: { name: true, phone: true } },
+        store: { select: { id: true, name: true } },
+        activities: {
+          where: {
+            OR: [
+              { label: { contains: 'reject', mode: 'insensitive' } },
+              { label: { contains: 'assign', mode: 'insensitive' } },
+              { label: { contains: 'deliver', mode: 'insensitive' } },
+              { label: { contains: 'pickup', mode: 'insensitive' } },
+              { label: { contains: 'confirm', mode: 'insensitive' } },
+            ],
+          },
+          orderBy: { createdAt: 'desc' },
+          take: 12,
+          select: { label: true, detail: true, actor: true, createdAt: true },
+        },
+      },
+    })
+
+    const [mapped] = await mapRidersWithAssignments([rider])
     res.json({
-      riders: riders.map((rider) => ({
-        ...rider,
-        email: rider.user?.email ?? '',
+      rider: mapped,
+      orders: orders.map((order) => ({
+        number: order.number,
+        status: order.status,
+        total: money(order.total),
+        paymentLabel: order.paymentLabel,
+        paymentStatus: order.paymentStatus,
+        addressLine: order.addressLine,
+        deliveryType: order.deliveryType,
+        createdAt: order.createdAt.toISOString(),
+        customerName: order.customer.name,
+        customerPhone: order.customer.phone,
+        storeName: order.store.name,
+        storeId: order.store.id,
+        codExpectedAmount: order.codExpectedAmount != null ? money(order.codExpectedAmount) : null,
+        codCollectedAmount: order.codCollectedAmount != null ? money(order.codCollectedAmount) : null,
+        codCollectedAt: order.codCollectedAt?.toISOString() ?? null,
+        codCollectionNote: order.codCollectionNote,
+        activities: order.activities.map((item) => ({
+          label: item.label,
+          detail: item.detail,
+          actor: item.actor,
+          createdAt: item.createdAt.toISOString(),
+        })),
       })),
     })
   } catch (error) {
@@ -901,7 +1050,7 @@ adminRouter.post('/riders/:id/approve', async (req, res, next) => {
         title: 'Rider approved',
         body: `${updated.name} can now sign in and take orders for the assigned pharmacy.`,
         at: 'Just now',
-        page: 'pharmacies',
+        page: 'riders',
       },
     }).catch(() => undefined)
 
@@ -946,25 +1095,46 @@ adminRouter.post('/riders/:id/reject', async (req, res, next) => {
 
 adminRouter.post('/riders', async (req, res, next) => {
   try {
-    const body = z.object({
+    const body = z
+      .object({
         storeId: z.string().min(1),
         name: z.string().trim().min(1).max(80),
         phone: z.string().trim().max(40).optional(),
         vehicle: z.string().trim().max(40).optional(),
         notes: z.string().trim().max(240).optional(),
         active: z.boolean().optional(),
-      isPrimary: z.boolean().optional(),
-      email: z.string().trim().email().optional(),
-      password: z.string().min(6).max(120).optional(),
-    }).parse(req.body)
+        isPrimary: z.boolean().optional(),
+        email: z.string().trim().email().optional(),
+        password: z.string().min(6).max(120).optional(),
+        /**
+         * When true, rider stays pending until Admin approves (secure workflow).
+         * Default false preserves store-desk create which activates immediately.
+         */
+        requireApproval: z.boolean().optional(),
+      })
+      .parse(req.body)
 
     await assertStoreAccess(req.user!, body.storeId)
 
-    if (body.isPrimary) {
+    const requireApproval = body.requireApproval === true
+    if (requireApproval && (!body.email || !body.password)) {
+      throw new HttpError(400, 'Pending riders need a login email and password (min 6 characters)')
+    }
+
+    if (body.isPrimary && !requireApproval) {
       await prisma.rider.updateMany({
         where: { storeId: body.storeId, isPrimary: true },
         data: { isPrimary: false },
       })
+    }
+
+    const phone = (body.phone ?? '').trim()
+    if (phone) {
+      const phoneTaken = await prisma.rider.findFirst({
+        where: { phone, NOT: { approvalStatus: 'rejected' } },
+        select: { id: true },
+      })
+      if (phoneTaken) throw new HttpError(409, 'That phone number is already linked to a rider')
     }
 
     let userId: string | null = null
@@ -979,7 +1149,7 @@ adminRouter.post('/riders', async (req, res, next) => {
           email,
           passwordHash,
           name: body.name,
-          phone: body.phone ?? '',
+          phone,
           role: 'RIDER',
           storeId: body.storeId,
         },
@@ -992,15 +1162,28 @@ adminRouter.post('/riders', async (req, res, next) => {
         storeId: body.storeId,
         userId,
         name: body.name,
-        phone: body.phone ?? '',
+        phone,
         vehicle: body.vehicle?.trim() || 'Bike',
         notes: body.notes ?? '',
-        active: body.active ?? true,
-        isPrimary: body.isPrimary ?? false,
-        approvalStatus: 'approved',
-        reviewedAt: new Date(),
+        active: requireApproval ? false : (body.active ?? true),
+        isPrimary: requireApproval ? false : (body.isPrimary ?? false),
+        approvalStatus: requireApproval ? 'pending' : 'approved',
+        reviewedAt: requireApproval ? null : new Date(),
       },
     })
+
+    await prisma.notice
+      .create({
+        data: {
+          title: requireApproval ? 'Rider created — pending approval' : 'Rider created',
+          body: requireApproval
+            ? `${created.name} was added by admin and waits for approval before delivering.`
+            : `${created.name} was added and approved for the assigned pharmacy.`,
+          at: 'Just now',
+          page: 'riders',
+        },
+      })
+      .catch(() => undefined)
 
     res.status(201).json(created)
   } catch (error) {
@@ -1160,8 +1343,10 @@ adminRouter.post('/orders/:number/status', async (req, res, next) => {
       order.paymentStatus === 'unpaid' &&
       (body.status === 'delivered' || body.status === 'collected')
 
-    await prisma.order.update({
-      where: { id: order.id },
+    // Optimistic lock so admin and rider updates cannot silently overwrite each other.
+    // COD payment flip is included in the same locked write (no second update).
+    const locked = await prisma.order.updateMany({
+      where: { id: order.id, status: order.status },
       data: {
         status: body.status,
         ...(body.cancelReason != null
@@ -1182,6 +1367,13 @@ adminRouter.post('/orders/:number/status', async (req, res, next) => {
             : {}),
       },
     })
+    if (locked.count !== 1) {
+      throw new HttpError(
+        409,
+        'This order was updated elsewhere. Refresh and try again.',
+        'STATUS_CONFLICT',
+      )
+    }
 
     await prisma.orderActivity.create({
       data: {
@@ -1251,6 +1443,110 @@ adminRouter.post('/orders/:number/status', async (req, res, next) => {
     }
 
     res.status(204).end()
+  } catch (error) {
+    next(zodFail(error))
+  }
+})
+
+/** Manually assign (or reassign) a delivery order to an active approved store rider. */
+adminRouter.post('/orders/:number/assign-rider', async (req, res, next) => {
+  try {
+    const body = z
+      .object({
+        riderId: z.string().trim().min(1),
+      })
+      .parse(req.body)
+
+    const order = await prisma.order.findUnique({
+      where: { number: req.params.number },
+      include: { store: true, rider: true },
+    })
+    if (!order) throw new HttpError(404, 'Order not found')
+
+    if (order.deliveryType === 'pickup') {
+      throw new HttpError(400, 'Pickup orders are not assigned to riders')
+    }
+    if (order.status !== 'placed') {
+      throw new HttpError(400, 'Only placed delivery orders can be assigned to a rider')
+    }
+
+    const access = await assertStoreAccess(req.user!, order.storeId, {
+      roles: ['OWNER', 'STORE_MANAGER', 'ORDER_STAFF'],
+    })
+    if (!canManageOrders(access.deskRole) && req.user!.role !== 'ADMIN') {
+      throw new HttpError(403, 'Your role cannot assign riders to orders')
+    }
+
+    const rider = await prisma.rider.findFirst({
+      where: {
+        id: body.riderId,
+        storeId: order.storeId,
+        active: true,
+        approvalStatus: 'approved',
+      },
+    })
+    if (!rider) {
+      throw new HttpError(400, 'Choose an active approved rider for this pharmacy')
+    }
+    if (order.riderId === rider.id) {
+      throw new HttpError(400, 'This rider is already assigned to the order')
+    }
+
+    const previousRiderId = order.riderId
+    const locked = await prisma.order.updateMany({
+      where: {
+        id: order.id,
+        status: 'placed',
+        riderId: previousRiderId,
+      },
+      data: { riderId: rider.id },
+    })
+    if (locked.count !== 1) {
+      throw new HttpError(
+        409,
+        'This order was updated elsewhere. Refresh and try again.',
+        'STATUS_CONFLICT',
+      )
+    }
+
+    await prisma.orderActivity.create({
+      data: {
+        orderId: order.id,
+        label: previousRiderId ? 'Rider reassigned' : 'Rider assigned',
+        detail: rider.name,
+        actor: req.user!.name,
+      },
+    })
+
+    await notifyRiderInbox({
+      riderId: rider.id,
+      userId: rider.userId,
+      type: 'order',
+      title: 'New delivery order',
+      body: `${order.number} at ${order.store.name} — confirm, pick up the medicine, then deliver to the customer.`,
+      data: {
+        orderNumber: order.number,
+        storeId: order.storeId,
+        status: order.status,
+        action: 'confirm',
+      },
+    })
+
+    await writeAudit({
+      actorId: req.user!.id,
+      storeId: order.storeId,
+      action: 'order.assign_rider',
+      detail: `Assigned ${rider.name} to ${order.number}`,
+      meta: { riderId: rider.id, previousRiderId },
+    }).catch(() => undefined)
+
+    res.json({
+      number: order.number,
+      status: 'placed',
+      riderId: rider.id,
+      riderName: rider.name,
+      previousRiderId,
+    })
   } catch (error) {
     next(zodFail(error))
   }

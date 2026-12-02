@@ -360,6 +360,10 @@ model Rider {
   vehicleDocumentUrl   String               @default("")
   rejectedReason       String               @default("")
   reviewedAt           DateTime?
+  /** Latest live GPS ping from the rider app (MOB delivery tracking). */
+  lastLat              Float?
+  lastLng              Float?
+  lastLocationAt       DateTime?
   createdAt            DateTime             @default(now())
   orders               Order[]
   notifications        RiderNotification[]
@@ -524,6 +528,12 @@ model Order {
   cancelReason         String              @default("")
   refundReason         String              @default("")
   refundAmount         Decimal             @default(0) @db.Decimal(12, 2)
+  /** Set at create for COD orders (= order total). Null for online-paid orders. */
+  codExpectedAmount    Decimal?            @db.Decimal(12, 2)
+  /** Amount the rider recorded at delivery. Null until successful COD collection. */
+  codCollectedAmount   Decimal?            @db.Decimal(12, 2)
+  codCollectedAt       DateTime?
+  codCollectionNote    String              @default("")
   productSubtotal      Decimal             @db.Decimal(12, 2)
   deliveryCharge       Decimal             @db.Decimal(12, 2)
   serviceCharge        Decimal             @db.Decimal(12, 2)
