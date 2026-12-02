@@ -719,6 +719,99 @@ adminRouter.post('/orders/:number/rider', async (req, res, next) => {
   }
 })
 
+/* ===== Refund / return workflow =====
+ * wrong_item      -> order was delivered/collected, wrong medicine given. Status stays, money goes back.
+ * failed_delivery -> order was out for delivery and could not be delivered. Order is cancelled, stock is released.
+ * Refund can be partial or full. Total refunded can never be more than the order total. */
+adminRouter.post('/orders/:number/refund', async (req, res, next) => {
+  try {
+    const body = z
+      .object({
+        reason: z.enum(['wrong_item', 'failed_delivery']),
+        amount: z.number().positive(),
+        note: z.string().trim().max(300).optional(),
+      })
+      .parse(req.body)
+    const order = await prisma.order.findUnique({
+      where: { number: req.params.number },
+      include: { store: true, items: true },
+    })
+    if (!order) throw new HttpError(404, 'Order not found')
+    await assertStoreAccess(req.user!, order.storeId, { requireRefund: true })
+
+    if (order.status === 'cancelled') throw new HttpError(400, 'This order is already cancelled')
+    if (order.paymentStatus === 'unpaid') throw new HttpError(400, 'This order is unpaid, so there is nothing to refund')
+    if (order.paymentStatus === 'refunded') throw new HttpError(400, 'This order is already fully refunded')
+
+    if (body.reason === 'wrong_item' && order.status !== 'delivered' && order.status !== 'collected') {
+      throw new HttpError(400, 'Wrong item refund is only for delivered or collected orders')
+    }
+    if (body.reason === 'failed_delivery' && order.status !== 'out_for_delivery') {
+      throw new HttpError(400, 'Failed delivery refund is only for orders that are out for delivery')
+    }
+
+    const total = money(order.total)
+    const already = money(order.refundAmount)
+    const left = Math.round((total - already) * 100) / 100
+    if (body.amount > left) {
+      throw new HttpError(400, `Refund cannot be more than ${left.toFixed(2)} (order total ${total.toFixed(2)}, already refunded ${already.toFixed(2)})`)
+    }
+    const newRefunded = Math.round((already + body.amount) * 100) / 100
+    const full = newRefunded >= total
+    const label = body.reason === 'wrong_item' ? 'Wrong item' : 'Failed delivery'
+    const note = body.note ? `${label}: ${body.note}` : label
+
+    await prisma.order.update({
+      where: { id: order.id },
+      data: {
+        refundAmount: dec(newRefunded),
+        refundReason: order.refundReason ? `${order.refundReason} | ${note}` : note,
+        paymentStatus: full ? 'refunded' : 'partially_refunded',
+        ...(body.reason === 'failed_delivery' ? { status: 'cancelled', cancelReason: note } : {}),
+      },
+    })
+    await prisma.orderActivity.create({
+      data: {
+        orderId: order.id,
+        label: `${full ? 'Full' : 'Partial'} refund ${body.amount.toFixed(2)} - ${label}`,
+        detail: `${note}. Payment: ${full ? 'refunded' : 'partially refunded'} (${newRefunded.toFixed(2)} of ${total.toFixed(2)})`,
+        actor: req.user!.name,
+      },
+    })
+    if (body.reason === 'failed_delivery') {
+      for (const item of order.items) {
+        if (!item.productId) continue
+        await recordStockMovement({
+          productId: item.productId,
+          storeId: order.storeId,
+          quantity: item.quantity,
+          reason: 'cancellation_release',
+          orderNumber: order.number,
+          userId: req.user!.id,
+          note: 'Delivery failed',
+        })
+      }
+    }
+    await writeAudit({
+      actorId: req.user!.id,
+      storeId: order.storeId,
+      action: 'order.refund',
+      detail: `${full ? 'Full' : 'Partial'} refund ${body.amount} on ${order.number} (${label})`,
+      meta: { order: order.number, amount: body.amount, orderTotal: total, reason: note },
+    })
+    await notifyCustomer({
+      customerId: order.customerId,
+      type: 'order',
+      title: full ? 'Order refunded' : 'Partial refund',
+      body: `${body.amount.toFixed(2)} will be refunded for ${order.number} (${label.toLowerCase()}).`,
+      data: { orderNumber: order.number },
+    })
+    res.json({ ok: true, refundAmount: newRefunded, paymentStatus: full ? 'refunded' : 'partially_refunded', status: body.reason === 'failed_delivery' ? 'cancelled' : order.status })
+  } catch (error) {
+    next(error)
+  }
+})
+
 adminRouter.post('/orders/:number/status', async (req, res, next) => {
   try {
     const body = z
@@ -747,6 +840,10 @@ adminRouter.post('/orders/:number/status', async (req, res, next) => {
     })
     if (!canManageOrders(access.deskRole) && req.user!.role !== 'ADMIN') {
       throw new HttpError(403, 'Your role cannot update orders')
+    }
+    if (order.paymentStatus === 'refunded' || order.paymentStatus === 'partially_refunded') {
+      if (body.status === 'cancelled') throw new HttpError(400, 'This order already has a refund, so it cannot be cancelled')
+      if (order.paymentStatus === 'refunded') throw new HttpError(400, 'This order is fully refunded and cannot change status')
     }
     assertStatusTransition(order.deliveryType, order.status, body.status)
     if (body.status === 'cancelled' && body.refundAmount && body.refundAmount > 0) {
@@ -927,6 +1024,25 @@ adminRouter.post('/prescriptions/:number/decision', async (req, res, next) => {
         items: enrichedItems.map((item) => ({ sku: item.sku, qty: item.approvedQty })),
       },
     })
+    if (body.status === 'dispensed') {
+      // Controlled medicine dispensed straight from the prescription (no app order): still keep a record.
+      const stored = (Array.isArray(prescription.verifiedItems) ? prescription.verifiedItems : []) as { productId?: string; name?: string; approvedQty?: number }[]
+      const ids = stored.map((item) => item.productId).filter((id): id is string => Boolean(id))
+      if (ids.length) {
+        const controlled = await prisma.product.findMany({ where: { id: { in: ids }, controlled: true }, select: { id: true } })
+        const controlledIds = new Set(controlled.map((item) => item.id))
+        const lines = stored.filter((item) => item.productId && controlledIds.has(item.productId))
+        if (lines.length) {
+          await writeAudit({
+            actorId: req.user!.id,
+            storeId: prescription.storeId,
+            action: 'controlled.sale',
+            detail: `${updated.number} (dispensed from prescription): ${lines.map((item) => `${item.name} x${item.approvedQty ?? 1}`).join(', ')}`,
+            meta: { prescription: updated.number, direct: true },
+          })
+        }
+      }
+    }
     const titles: Record<string, string> = {
       needs_clearer_photo: 'Clearer photo needed',
       approved: 'Prescription verified',

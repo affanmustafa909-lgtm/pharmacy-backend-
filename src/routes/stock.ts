@@ -118,12 +118,22 @@ stockRouter.get('/:productId/history', async (req, res, next) => {
       orderBy: { createdAt: 'desc' },
       take: 200,
     })
+    // Transfer notes store raw ids. Show store names instead (also fixes old entries).
+    const noteRe = /Transfer (\S+) (from|to) store (\S+)/
+    const storeIds = [...new Set(moves.map((m) => noteRe.exec(m.note ?? '')?.[3]).filter((id): id is string => Boolean(id)))]
+    const storeRows = storeIds.length ? await prisma.store.findMany({ where: { id: { in: storeIds } }, select: { id: true, name: true } }) : []
+    const storeName = new Map(storeRows.map((s) => [s.id, s.name]))
+    const niceNote = (note: string) =>
+      note.replace(noteRe, (_all, id: string, dir: string, store: string) => {
+        const name = storeName.get(store) ?? 'another store'
+        return `${dir === 'from' ? 'Received from' : 'Sent to'} ${name} (Transfer #${id.slice(-5).toUpperCase()})`
+      })
     res.json({
       movements: moves.map((m) => ({
         id: m.id,
         quantity: m.quantity,
         reason: m.reason,
-        note: m.note,
+        note: niceNote(m.note ?? ''),
         orderNumber: m.orderNumber,
         batchNumber: m.batchNumber,
         unitCost: m.unitCost === null ? null : Number(m.unitCost),

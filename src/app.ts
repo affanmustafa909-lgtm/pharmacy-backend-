@@ -19,6 +19,7 @@ import { teamRouter } from './routes/team.js'
 import { stockRouter } from './routes/stock.js'
 import { purchasingRouter } from './routes/purchasing.js'
 import { analyticsRouter } from './routes/analytics.js'
+import { favoriteRouter } from './routes/favorites.js'
 export function createApp() {
   const app = express()
   app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }))
@@ -40,6 +41,7 @@ export function createApp() {
   app.use('/complaints', customerComplaintRouter)
   app.use('/admin/orders', adminOrderRouter)
   app.use('/addresses', addressRouter)
+  app.use('/favorites', favoriteRouter)
   app.use('/reminders', reminderRouter)
   app.use('/prescriptions', prescriptionRouter)
   app.use('/notifications', notificationRouter)

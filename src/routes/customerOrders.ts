@@ -102,7 +102,7 @@ customerOrderRouter.post('/', async (req, res, next) => {
 customerOrderRouter.get('/mine', async (req, res) => {
   const orders = await prisma.order.findMany({
     where: { customerId: req.user!.id },
-    include: { items: true, charges: true, store: true, rider: true },
+    include: { items: true, charges: true, store: true },
     orderBy: { createdAt: 'desc' },
     take: 40,
   })
@@ -115,6 +115,9 @@ customerOrderRouter.get('/mine', async (req, res) => {
       deliveryType: order.deliveryType,
       paymentLabel: order.paymentLabel,
       createdAt: order.createdAt.toISOString(),
+      paymentStatus: order.paymentStatus,
+      refundAmount: money(order.refundAmount),
+      refundReason: order.refundReason,
       itemCount: order.items.reduce((sum, item) => sum + item.quantity, 0),
       items: order.items.map((item) => ({
         productId: item.productId,
@@ -212,7 +215,7 @@ customerOrderRouter.get('/:number/receipt', async (req, res, next) => {
   try {
     const order = await prisma.order.findFirst({
       where: { number: req.params.number, customerId: req.user!.id },
-      include: { items: true, charges: true, store: true, rider: true },
+      include: { items: true, charges: true, store: true },
     })
     if (!order) throw new HttpError(404, 'Order not found')
     const detail = mapOrderDetail(order)
@@ -231,7 +234,7 @@ customerOrderRouter.get('/:number', async (req, res, next) => {
   try {
     const order = await prisma.order.findFirst({
       where: { number: req.params.number, customerId: req.user!.id },
-      include: { items: true, charges: true, store: true, rider: true },
+      include: { items: true, charges: true, store: true },
     })
     if (!order) throw new HttpError(404, 'Order not found')
     res.json(mapOrderDetail(order))
