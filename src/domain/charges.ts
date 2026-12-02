@@ -47,6 +47,8 @@ export class DeliveryRuleConfigurationError extends Error {
   }
 }
 
+export const MAX_DELIVERY_DISTANCE_KM = 30
+
 const ALLOWED_BASES: Record<ChargeKind, PercentBase[]> = {
   DELIVERY: ['PRODUCT_SUBTOTAL'],
   SERVICE: ['PRODUCT_SUBTOTAL', 'DELIVERY', 'PRODUCT_AND_DELIVERY'],
@@ -139,10 +141,26 @@ function selectDeliveryRules(
     return sorted.length ? [sorted[0]] : []
   }
 
+  if (distanceKm != null && Number.isFinite(distanceKm)) {
+    const safeDistance = Math.max(0, distanceKm)
+
+    if (safeDistance > MAX_DELIVERY_DISTANCE_KM) {
+      throw new DeliveryRuleConfigurationError(
+        `Delivery is unavailable beyond ${MAX_DELIVERY_DISTANCE_KM} km.`,
+      )
+    }
+  }
+
   const tiered = scopedRules.filter(hasDistanceBounds)
   if (tiered.length === 0) return scopedRules
 
   const safeDistance = Math.max(0, distanceKm)
+
+  if (safeDistance > MAX_DELIVERY_DISTANCE_KM) {
+    throw new DeliveryRuleConfigurationError(
+      `Delivery is unavailable beyond ${MAX_DELIVERY_DISTANCE_KM} km.`,
+    )
+  }
   const matched = tiered.filter((rule) => {
     const minOk = rule.minDistanceKm == null || safeDistance >= rule.minDistanceKm
     const maxOk = rule.maxDistanceKm == null || safeDistance < rule.maxDistanceKm
@@ -249,3 +267,6 @@ export function calculateCharges(
     lines,
   }
 }
+
+
+

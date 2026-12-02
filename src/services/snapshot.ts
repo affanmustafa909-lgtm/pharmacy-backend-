@@ -1,5 +1,5 @@
 import type { AuthUser } from '../lib/auth.js'
-import { isExpired } from '../lib/expiry.js'
+import { isExpired, parseExpiry } from '../lib/expiry.js'
 import { prisma } from '../lib/prisma.js'
 import { accessibleStoreIds, loadStoreAccess } from './permissions.js'
 import { normalizeMobileConfig } from './mobileConfig.js'
@@ -78,6 +78,7 @@ export async function buildSnapshot(actor: AuthUser) {
           rider: true,
           items: true,
           charges: true,
+          paymentTransaction: true,
           activities: { orderBy: { createdAt: 'asc' } },
         },
         orderBy: { createdAt: 'desc' },
@@ -207,15 +208,12 @@ export async function buildSnapshot(actor: AuthUser) {
     const threshold = product.lowStockThreshold ?? product.store.lowStockThreshold ?? lowStockThreshold
     return product.stock > 0 && product.stock <= threshold
   }).length
+   const expiryLimit = new Date()
+  expiryLimit.setDate(expiryLimit.getDate() + 60)
   const expiringBatches = batches.filter((batch) => {
-    if (isExpired(batch.expiry) || batch.quantity <= 0) return false
-    const [month, year] = batch.expiry.split('/').map((part) => Number(part))
-    if (!month || !year) return false
-    const fullYear = year < 100 ? 2000 + year : year
-    const expiryDate = new Date(fullYear, month, 0)
-    const in30 = new Date()
-    in30.setDate(in30.getDate() + 30)
-    return expiryDate <= in30
+    if (batch.quantity <= 0 || isExpired(batch.expiry)) return false
+    const expiryDate = parseExpiry(batch.expiry)
+    return expiryDate !== null && expiryDate <= expiryLimit
   }).length
   const ordersTodayCount = orders.filter((order) => order.createdAt.toDateString() === today && order.status !== 'cancelled').length
 
@@ -275,6 +273,11 @@ export async function buildSnapshot(actor: AuthUser) {
       deliveryType: order.deliveryType,
       deliveryDistanceKm: order.deliveryDistanceKm,
       paymentLabel: order.paymentLabel,
+      transactionId: order.paymentTransaction?.transactionId ?? null,
+      paymentMethod: order.paymentTransaction?.method ?? null,
+      cardLast4: order.paymentTransaction?.cardLast4 || null,
+      cardBrand: order.paymentTransaction?.cardBrand || null,
+      paidAt: order.paymentTransaction?.paidAt?.toISOString() ?? null,
       addressLine: order.addressLine,
       prescriptionNumber: order.prescriptionNumber,
       cancelReason: order.cancelReason,
@@ -335,12 +338,17 @@ export async function buildSnapshot(actor: AuthUser) {
       pharmacyId: item.storeId,
       pharmacyName: item.store.name,
       status: item.status,
+      uploadType: item.uploadType || 'prescription',
       quantity: item.quantity,
       submittedAt: item.submittedAt.toISOString(),
+      updatedAt: item.updatedAt.toISOString(),
       notes: item.notes,
       imageUrl: item.imageUrl,
       imageReadable: item.imageReadable,
       scannedText: item.scannedText,
+      detectedDetails:
+        item.detectedDetails && typeof item.detectedDetails === 'object' ? item.detectedDetails : {},
+      linkedProductId: item.linkedProductId ?? null,
       verifiedItems: Array.isArray(item.verifiedItems) ? item.verifiedItems : [],
       customerNote: item.customerNote,
       reviewer: item.reviewer?.name ?? '',

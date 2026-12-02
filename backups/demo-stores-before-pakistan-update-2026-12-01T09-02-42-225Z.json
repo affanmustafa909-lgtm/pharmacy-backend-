@@ -1,0 +1,346 @@
+[
+  {
+    "id": "cmwvzvsk50002vh58wx848b72",
+    "code": "HCP",
+    "name": "Health Care Pharmacy",
+    "address": "920 Lexington Ave, New York, NY",
+    "city": "",
+    "country": "",
+    "maxDeliveryDistanceKm": null,
+    "openUntil": "8:00 PM",
+    "weeklyHours": {
+      "fri": {
+        "open": "09:00",
+        "close": "22:00"
+      },
+      "mon": {
+        "open": "09:00",
+        "close": "22:00"
+      },
+      "sat": {
+        "open": "10:00",
+        "close": "20:00"
+      },
+      "sun": {
+        "open": "10:00",
+        "close": "18:00"
+      },
+      "thu": {
+        "open": "09:00",
+        "close": "22:00"
+      },
+      "tue": {
+        "open": "09:00",
+        "close": "22:00"
+      },
+      "wed": {
+        "open": "09:00",
+        "close": "22:00"
+      }
+    },
+    "closedDays": [],
+    "holidayHours": [],
+    "mapLat": 40.7701,
+    "mapLng": -73.9642,
+    "rating": 4.8,
+    "status": "active",
+    "isOpen": true,
+    "acceptingOrders": true,
+    "phone": "+1 (212) 555-0119",
+    "pharmacist": "Mina Rahman",
+    "managerUserId": null,
+    "pharmacistUserId": null,
+    "lowStockThreshold": 12,
+    "createdAt": "2026-11-25T10:42:46.229Z",
+    "deliveryOptions": [
+      {
+        "id": "cmwvzvxhj002nvh58r05b256g",
+        "storeId": "cmwvzvsk50002vh58wx848b72",
+        "type": "standard",
+        "label": "Standard",
+        "available": true,
+        "fee": "3.5",
+        "etaMinutes": 60,
+        "deliveryArea": "Manhattan"
+      },
+      {
+        "id": "cmwvzvxhj002ovh58qwdp8q6r",
+        "storeId": "cmwvzvsk50002vh58wx848b72",
+        "type": "express",
+        "label": "Express",
+        "available": true,
+        "fee": "6.5",
+        "etaMinutes": 30,
+        "deliveryArea": "Manhattan"
+      },
+      {
+        "id": "cmwvzvxhj002pvh5844wrqw4a",
+        "storeId": "cmwvzvsk50002vh58wx848b72",
+        "type": "pickup",
+        "label": "Pickup",
+        "available": true,
+        "fee": "0",
+        "etaMinutes": 20,
+        "deliveryArea": ""
+      }
+    ]
+  },
+  {
+    "id": "cmwvzvsk20001vh58licbjo86",
+    "code": "CTY",
+    "name": "City Pharmacy",
+    "address": "180 8th Ave, New York, NY",
+    "city": "",
+    "country": "",
+    "maxDeliveryDistanceKm": null,
+    "openUntil": "9:00 PM",
+    "weeklyHours": {
+      "fri": {
+        "open": "09:00",
+        "close": "22:00"
+      },
+      "mon": {
+        "open": "09:00",
+        "close": "22:00"
+      },
+      "sat": {
+        "open": "10:00",
+        "close": "20:00"
+      },
+      "sun": {
+        "open": "10:00",
+        "close": "18:00"
+      },
+      "thu": {
+        "open": "09:00",
+        "close": "22:00"
+      },
+      "tue": {
+        "open": "09:00",
+        "close": "22:00"
+      },
+      "wed": {
+        "open": "09:00",
+        "close": "22:00"
+      }
+    },
+    "closedDays": [],
+    "holidayHours": [],
+    "mapLat": 40.742,
+    "mapLng": -74.001,
+    "rating": 4.7,
+    "status": "active",
+    "isOpen": true,
+    "acceptingOrders": true,
+    "phone": "+1 (212) 555-0108",
+    "pharmacist": "Leo Martins",
+    "managerUserId": null,
+    "pharmacistUserId": "cmwvzvtrf0006vh587pxadbv5",
+    "lowStockThreshold": 12,
+    "createdAt": "2026-11-25T10:42:46.226Z",
+    "deliveryOptions": [
+      {
+        "id": "cmwvzvxhc002hvh588gra9q3o",
+        "storeId": "cmwvzvsk20001vh58licbjo86",
+        "type": "standard",
+        "label": "Standard",
+        "available": true,
+        "fee": "4",
+        "etaMinutes": 60,
+        "deliveryArea": "Manhattan"
+      },
+      {
+        "id": "cmwvzvxhc002ivh580osya5o0",
+        "storeId": "cmwvzvsk20001vh58licbjo86",
+        "type": "express",
+        "label": "Express",
+        "available": true,
+        "fee": "7",
+        "etaMinutes": 30,
+        "deliveryArea": "Manhattan"
+      },
+      {
+        "id": "cmwvzvxhc002jvh58fq9k0qq5",
+        "storeId": "cmwvzvsk20001vh58licbjo86",
+        "type": "pickup",
+        "label": "Pickup",
+        "available": true,
+        "fee": "0",
+        "etaMinutes": 20,
+        "deliveryArea": ""
+      }
+    ]
+  },
+  {
+    "id": "cmwvzvsk80003vh58qpvarkbn",
+    "code": "NEW",
+    "name": "New Branch Pharmacy",
+    "address": "100 Broadway, New York, NY",
+    "city": "",
+    "country": "",
+    "maxDeliveryDistanceKm": null,
+    "openUntil": "9:00 PM",
+    "weeklyHours": {
+      "fri": {
+        "open": "09:00",
+        "close": "22:00"
+      },
+      "mon": {
+        "open": "09:00",
+        "close": "22:00"
+      },
+      "sat": {
+        "open": "10:00",
+        "close": "20:00"
+      },
+      "sun": {
+        "open": "10:00",
+        "close": "18:00"
+      },
+      "thu": {
+        "open": "09:00",
+        "close": "22:00"
+      },
+      "tue": {
+        "open": "09:00",
+        "close": "22:00"
+      },
+      "wed": {
+        "open": "09:00",
+        "close": "22:00"
+      }
+    },
+    "closedDays": [],
+    "holidayHours": [],
+    "mapLat": 40.7074,
+    "mapLng": -74.0113,
+    "rating": 4.6,
+    "status": "active",
+    "isOpen": true,
+    "acceptingOrders": true,
+    "phone": "+1 (212) 555-0199",
+    "pharmacist": "Nina Manager",
+    "managerUserId": "cmwvzvubo0008vh584akuld2i",
+    "pharmacistUserId": "cmwvzvubo0008vh584akuld2i",
+    "lowStockThreshold": 12,
+    "createdAt": "2026-11-25T10:42:46.232Z",
+    "deliveryOptions": [
+      {
+        "id": "cmwvzvxhq002tvh58ykl4i43u",
+        "storeId": "cmwvzvsk80003vh58qpvarkbn",
+        "type": "standard",
+        "label": "Standard",
+        "available": true,
+        "fee": "3.5",
+        "etaMinutes": 60,
+        "deliveryArea": "Manhattan"
+      },
+      {
+        "id": "cmwvzvxhq002uvh58tyxorhkn",
+        "storeId": "cmwvzvsk80003vh58qpvarkbn",
+        "type": "express",
+        "label": "Express",
+        "available": true,
+        "fee": "6.5",
+        "etaMinutes": 30,
+        "deliveryArea": "Manhattan"
+      },
+      {
+        "id": "cmwvzvxhq002vvh58sv0mij0b",
+        "storeId": "cmwvzvsk80003vh58qpvarkbn",
+        "type": "pickup",
+        "label": "Pickup",
+        "available": true,
+        "fee": "0",
+        "etaMinutes": 20,
+        "deliveryArea": ""
+      }
+    ]
+  },
+  {
+    "id": "cmwvzvsid0000vh584vtgg8tq",
+    "code": "ALI",
+    "name": "Ali Pharmacy",
+    "address": "245 Park Ave, New York, NY",
+    "city": "",
+    "country": "",
+    "maxDeliveryDistanceKm": null,
+    "openUntil": "10:00 PM",
+    "weeklyHours": {
+      "fri": {
+        "open": "09:00",
+        "close": "22:00"
+      },
+      "mon": {
+        "open": "09:00",
+        "close": "22:00"
+      },
+      "sat": {
+        "open": "10:00",
+        "close": "20:00"
+      },
+      "sun": {
+        "open": "10:00",
+        "close": "18:00"
+      },
+      "thu": {
+        "open": "09:00",
+        "close": "22:00"
+      },
+      "tue": {
+        "open": "09:00",
+        "close": "22:00"
+      },
+      "wed": {
+        "open": "09:00",
+        "close": "22:00"
+      }
+    },
+    "closedDays": [],
+    "holidayHours": [],
+    "mapLat": 40.7549,
+    "mapLng": -73.974,
+    "rating": 4.9,
+    "status": "paused",
+    "isOpen": true,
+    "acceptingOrders": false,
+    "phone": "+1 (212) 555-0100",
+    "pharmacist": "Ava Patel",
+    "managerUserId": null,
+    "pharmacistUserId": null,
+    "lowStockThreshold": 12,
+    "createdAt": "2026-11-25T10:42:46.155Z",
+    "deliveryOptions": [
+      {
+        "id": "cmwvzvxh4002bvh58px72omny",
+        "storeId": "cmwvzvsid0000vh584vtgg8tq",
+        "type": "standard",
+        "label": "Standard",
+        "available": true,
+        "fee": "3.5",
+        "etaMinutes": 60,
+        "deliveryArea": "Manhattan"
+      },
+      {
+        "id": "cmwvzvxh4002cvh58c8hahl4u",
+        "storeId": "cmwvzvsid0000vh584vtgg8tq",
+        "type": "express",
+        "label": "Express",
+        "available": true,
+        "fee": "6.5",
+        "etaMinutes": 30,
+        "deliveryArea": "Manhattan"
+      },
+      {
+        "id": "cmwvzvxh4002dvh58zsa6x7no",
+        "storeId": "cmwvzvsid0000vh584vtgg8tq",
+        "type": "pickup",
+        "label": "Pickup",
+        "available": true,
+        "fee": "0",
+        "etaMinutes": 20,
+        "deliveryArea": ""
+      }
+    ]
+  }
+]

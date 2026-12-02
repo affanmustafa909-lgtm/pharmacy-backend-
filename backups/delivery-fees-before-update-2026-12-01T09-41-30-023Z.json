@@ -1,0 +1,357 @@
+{
+  "createdAt": "2026-12-01T09:41:30.020Z",
+  "stores": [
+    {
+      "id": "cmwvzvsid0000vh584vtgg8tq",
+      "code": "ALI",
+      "name": "Ali Pharmacy",
+      "maxDeliveryDistanceKm": null,
+      "deliveryOptions": [
+        {
+          "id": "cmwvzvxh4002bvh58px72omny",
+          "storeId": "cmwvzvsid0000vh584vtgg8tq",
+          "type": "standard",
+          "label": "Standard",
+          "available": true,
+          "fee": "3.5",
+          "etaMinutes": 60,
+          "deliveryArea": "Faisalabad"
+        },
+        {
+          "id": "cmwvzvxh4002cvh58c8hahl4u",
+          "storeId": "cmwvzvsid0000vh584vtgg8tq",
+          "type": "express",
+          "label": "Express",
+          "available": true,
+          "fee": "6.5",
+          "etaMinutes": 30,
+          "deliveryArea": "Faisalabad"
+        },
+        {
+          "id": "cmwvzvxh4002dvh58zsa6x7no",
+          "storeId": "cmwvzvsid0000vh584vtgg8tq",
+          "type": "pickup",
+          "label": "Pickup",
+          "available": true,
+          "fee": "0",
+          "etaMinutes": 20,
+          "deliveryArea": ""
+        }
+      ],
+      "chargeRules": [
+        {
+          "id": "cmwvzvxgw0028vh588b4xkik0",
+          "storeId": "cmwvzvsid0000vh584vtgg8tq",
+          "serviceId": null,
+          "kind": "DELIVERY",
+          "label": "Standard delivery",
+          "mode": "FIXED",
+          "amount": "3.5",
+          "percentBase": null,
+          "deliveryType": "standard",
+          "minDistanceKm": null,
+          "maxDistanceKm": null,
+          "perKmRate": null,
+          "active": true,
+          "createdAt": "2026-11-25T10:42:52.592Z"
+        },
+        {
+          "id": "cmwvzvxgw0029vh58avdrppiu",
+          "storeId": "cmwvzvsid0000vh584vtgg8tq",
+          "serviceId": null,
+          "kind": "DELIVERY",
+          "label": "Express delivery",
+          "mode": "FIXED",
+          "amount": "6.5",
+          "percentBase": null,
+          "deliveryType": "express",
+          "minDistanceKm": null,
+          "maxDistanceKm": null,
+          "perKmRate": null,
+          "active": true,
+          "createdAt": "2026-11-25T10:42:52.592Z"
+        },
+        {
+          "id": "cmwvzvxgw002avh582aqworqg",
+          "storeId": "cmwvzvsid0000vh584vtgg8tq",
+          "serviceId": null,
+          "kind": "DELIVERY",
+          "label": "Store pickup",
+          "mode": "FIXED",
+          "amount": "0",
+          "percentBase": null,
+          "deliveryType": "pickup",
+          "minDistanceKm": null,
+          "maxDistanceKm": null,
+          "perKmRate": null,
+          "active": true,
+          "createdAt": "2026-11-25T10:42:52.592Z"
+        }
+      ]
+    },
+    {
+      "id": "cmwvzvsk20001vh58licbjo86",
+      "code": "CTY",
+      "name": "City Pharmacy",
+      "maxDeliveryDistanceKm": null,
+      "deliveryOptions": [
+        {
+          "id": "cmwvzvxhc002hvh588gra9q3o",
+          "storeId": "cmwvzvsk20001vh58licbjo86",
+          "type": "standard",
+          "label": "Standard",
+          "available": true,
+          "fee": "4",
+          "etaMinutes": 60,
+          "deliveryArea": "Lahore"
+        },
+        {
+          "id": "cmwvzvxhc002ivh580osya5o0",
+          "storeId": "cmwvzvsk20001vh58licbjo86",
+          "type": "express",
+          "label": "Express",
+          "available": true,
+          "fee": "7",
+          "etaMinutes": 30,
+          "deliveryArea": "Lahore"
+        },
+        {
+          "id": "cmwvzvxhc002jvh58fq9k0qq5",
+          "storeId": "cmwvzvsk20001vh58licbjo86",
+          "type": "pickup",
+          "label": "Pickup",
+          "available": true,
+          "fee": "0",
+          "etaMinutes": 20,
+          "deliveryArea": ""
+        }
+      ],
+      "chargeRules": [
+        {
+          "id": "cmwvzvxh9002evh58it5p49e4",
+          "storeId": "cmwvzvsk20001vh58licbjo86",
+          "serviceId": null,
+          "kind": "DELIVERY",
+          "label": "Standard delivery",
+          "mode": "FIXED",
+          "amount": "4",
+          "percentBase": null,
+          "deliveryType": "standard",
+          "minDistanceKm": null,
+          "maxDistanceKm": null,
+          "perKmRate": null,
+          "active": true,
+          "createdAt": "2026-11-25T10:42:52.605Z"
+        },
+        {
+          "id": "cmwvzvxh9002fvh58pqn6zfk2",
+          "storeId": "cmwvzvsk20001vh58licbjo86",
+          "serviceId": null,
+          "kind": "DELIVERY",
+          "label": "Express delivery",
+          "mode": "FIXED",
+          "amount": "7",
+          "percentBase": null,
+          "deliveryType": "express",
+          "minDistanceKm": null,
+          "maxDistanceKm": null,
+          "perKmRate": null,
+          "active": true,
+          "createdAt": "2026-11-25T10:42:52.605Z"
+        },
+        {
+          "id": "cmwvzvxh9002gvh586kpbubvj",
+          "storeId": "cmwvzvsk20001vh58licbjo86",
+          "serviceId": null,
+          "kind": "DELIVERY",
+          "label": "Store pickup",
+          "mode": "FIXED",
+          "amount": "0",
+          "percentBase": null,
+          "deliveryType": "pickup",
+          "minDistanceKm": null,
+          "maxDistanceKm": null,
+          "perKmRate": null,
+          "active": true,
+          "createdAt": "2026-11-25T10:42:52.605Z"
+        }
+      ]
+    },
+    {
+      "id": "cmwvzvsk50002vh58wx848b72",
+      "code": "HCP",
+      "name": "Health Care Pharmacy",
+      "maxDeliveryDistanceKm": null,
+      "deliveryOptions": [
+        {
+          "id": "cmwvzvxhj002nvh58r05b256g",
+          "storeId": "cmwvzvsk50002vh58wx848b72",
+          "type": "standard",
+          "label": "Standard",
+          "available": true,
+          "fee": "3.5",
+          "etaMinutes": 60,
+          "deliveryArea": "Karachi"
+        },
+        {
+          "id": "cmwvzvxhj002ovh58qwdp8q6r",
+          "storeId": "cmwvzvsk50002vh58wx848b72",
+          "type": "express",
+          "label": "Express",
+          "available": true,
+          "fee": "6.5",
+          "etaMinutes": 30,
+          "deliveryArea": "Karachi"
+        },
+        {
+          "id": "cmwvzvxhj002pvh5844wrqw4a",
+          "storeId": "cmwvzvsk50002vh58wx848b72",
+          "type": "pickup",
+          "label": "Pickup",
+          "available": true,
+          "fee": "0",
+          "etaMinutes": 20,
+          "deliveryArea": ""
+        }
+      ],
+      "chargeRules": [
+        {
+          "id": "cmwvzvxhg002kvh58u56jtbss",
+          "storeId": "cmwvzvsk50002vh58wx848b72",
+          "serviceId": null,
+          "kind": "DELIVERY",
+          "label": "Standard delivery",
+          "mode": "FIXED",
+          "amount": "3.5",
+          "percentBase": null,
+          "deliveryType": "standard",
+          "minDistanceKm": null,
+          "maxDistanceKm": null,
+          "perKmRate": null,
+          "active": true,
+          "createdAt": "2026-11-25T10:42:52.612Z"
+        },
+        {
+          "id": "cmwvzvxhg002lvh58kmmk3wje",
+          "storeId": "cmwvzvsk50002vh58wx848b72",
+          "serviceId": null,
+          "kind": "DELIVERY",
+          "label": "Express delivery",
+          "mode": "FIXED",
+          "amount": "6.5",
+          "percentBase": null,
+          "deliveryType": "express",
+          "minDistanceKm": null,
+          "maxDistanceKm": null,
+          "perKmRate": null,
+          "active": true,
+          "createdAt": "2026-11-25T10:42:52.612Z"
+        },
+        {
+          "id": "cmwvzvxhg002mvh584xu4qde2",
+          "storeId": "cmwvzvsk50002vh58wx848b72",
+          "serviceId": null,
+          "kind": "DELIVERY",
+          "label": "Store pickup",
+          "mode": "FIXED",
+          "amount": "0",
+          "percentBase": null,
+          "deliveryType": "pickup",
+          "minDistanceKm": null,
+          "maxDistanceKm": null,
+          "perKmRate": null,
+          "active": true,
+          "createdAt": "2026-11-25T10:42:52.612Z"
+        }
+      ]
+    },
+    {
+      "id": "cmwvzvsk80003vh58qpvarkbn",
+      "code": "NEW",
+      "name": "New Branch Pharmacy",
+      "maxDeliveryDistanceKm": null,
+      "deliveryOptions": [
+        {
+          "id": "cmwvzvxhq002tvh58ykl4i43u",
+          "storeId": "cmwvzvsk80003vh58qpvarkbn",
+          "type": "standard",
+          "label": "Standard",
+          "available": true,
+          "fee": "3.5",
+          "etaMinutes": 60,
+          "deliveryArea": "Islamabad"
+        },
+        {
+          "id": "cmwvzvxhq002uvh58tyxorhkn",
+          "storeId": "cmwvzvsk80003vh58qpvarkbn",
+          "type": "express",
+          "label": "Express",
+          "available": true,
+          "fee": "6.5",
+          "etaMinutes": 30,
+          "deliveryArea": "Islamabad"
+        },
+        {
+          "id": "cmwvzvxhq002vvh58sv0mij0b",
+          "storeId": "cmwvzvsk80003vh58qpvarkbn",
+          "type": "pickup",
+          "label": "Pickup",
+          "available": true,
+          "fee": "0",
+          "etaMinutes": 20,
+          "deliveryArea": ""
+        }
+      ],
+      "chargeRules": [
+        {
+          "id": "cmwvzvxhm002qvh58hajc2w0w",
+          "storeId": "cmwvzvsk80003vh58qpvarkbn",
+          "serviceId": null,
+          "kind": "DELIVERY",
+          "label": "Standard delivery",
+          "mode": "FIXED",
+          "amount": "3.5",
+          "percentBase": null,
+          "deliveryType": "standard",
+          "minDistanceKm": null,
+          "maxDistanceKm": null,
+          "perKmRate": null,
+          "active": true,
+          "createdAt": "2026-11-25T10:42:52.619Z"
+        },
+        {
+          "id": "cmwvzvxhm002rvh58dimhie0w",
+          "storeId": "cmwvzvsk80003vh58qpvarkbn",
+          "serviceId": null,
+          "kind": "DELIVERY",
+          "label": "Express delivery",
+          "mode": "FIXED",
+          "amount": "6.5",
+          "percentBase": null,
+          "deliveryType": "express",
+          "minDistanceKm": null,
+          "maxDistanceKm": null,
+          "perKmRate": null,
+          "active": true,
+          "createdAt": "2026-11-25T10:42:52.619Z"
+        },
+        {
+          "id": "cmwvzvxhm002svh58lik9yvn4",
+          "storeId": "cmwvzvsk80003vh58qpvarkbn",
+          "serviceId": null,
+          "kind": "DELIVERY",
+          "label": "Store pickup",
+          "mode": "FIXED",
+          "amount": "0",
+          "percentBase": null,
+          "deliveryType": "pickup",
+          "minDistanceKm": null,
+          "maxDistanceKm": null,
+          "perKmRate": null,
+          "active": true,
+          "createdAt": "2026-11-25T10:42:52.619Z"
+        }
+      ]
+    }
+  ]
+}

@@ -3,7 +3,7 @@ import { Router } from 'express'
 import { isExpired } from '../lib/expiry.js'
 import { HttpError } from '../lib/http.js'
 import { prisma } from '../lib/prisma.js'
-import { requireAuth, requireRole } from '../middleware/auth.js'
+import { optionalAuth, requireAuth, requireRole } from '../middleware/auth.js'
 import { isSellable, mapCatalogProduct } from '../services/catalogMap.js'
 import { DEFAULT_MAX_DELIVERY_DISTANCE_KM, resolveStoreCity } from '../domain/deliveryArea.js'
 import { filterStoresAvailableToCustomer } from '../services/availableStores.js'
@@ -13,8 +13,6 @@ import { normalizeMobileConfig } from '../services/mobileConfig.js'
 import { sellableStock } from '../services/inventory.js'
 
 export const catalogRouter = Router()
-
-catalogRouter.use(requireAuth, requireRole('CUSTOMER', 'ADMIN', 'STAFF'))
 
 catalogRouter.get('/mobile-config', async (_req, res, next) => {
   try {
@@ -66,7 +64,7 @@ catalogRouter.get('/promos/validate', async (req, res, next) => {
   }
 })
 
-catalogRouter.get('/stores', async (req, res, next) => {
+catalogRouter.get('/stores', optionalAuth, async (req, res, next) => {
   try {
     const addressId = String(req.query.addressId ?? '').trim() || undefined
     const latitudeRaw = String(req.query.lat ?? '').trim()
@@ -75,7 +73,7 @@ catalogRouter.get('/stores', async (req, res, next) => {
     const longitude = longitudeRaw ? Number(longitudeRaw) : null
 
     const stores = await prisma.store.findMany({
-      where: req.user!.role === 'CUSTOMER'
+      where: req.user?.role === 'CUSTOMER'
         ? { status: { in: ['draft', 'active', 'paused'] } }
         : { status: 'active', isOpen: true, acceptingOrders: true },
       include: {
@@ -87,17 +85,17 @@ catalogRouter.get('/stores', async (req, res, next) => {
       orderBy: { name: 'asc' },
     })
 
-    // Staff/admin browse all active stores. Customers only see pharmacies
-    // that can serve their delivery place (city / distance).
+    // Staff/admin browse all active stores. Guests/customers see pharmacies
+    // that can serve their delivery place (city / distance) when known.
     const visible =
-      req.user!.role === 'CUSTOMER'
-        ? await filterStoresAvailableToCustomer(stores, {
-            customerId: req.user!.id,
+      req.user && req.user.role !== 'CUSTOMER'
+        ? stores.map((store) => ({ ...store, deliveryDistanceKm: null as number | null, available: true }))
+        : await filterStoresAvailableToCustomer(stores, {
+            customerId: req.user?.id,
             addressId,
             latitude: Number.isFinite(latitude) ? latitude : null,
             longitude: Number.isFinite(longitude) ? longitude : null,
           })
-        : stores.map((store) => ({ ...store, deliveryDistanceKm: null as number | null, available: true }))
 
     res.json({
       stores: visible.map((store) => ({
@@ -424,10 +422,22 @@ catalogRouter.get('/products/:id/availability', async (req, res, next) => {
   }
 })
 
-catalogRouter.post('/products/:id/notify', async (req, res, next) => {
+catalogRouter.post(
+  '/products/:id/notify',
+  requireAuth,
+  requireRole('CUSTOMER', 'ADMIN', 'STAFF'),
+  async (req, res, next) => {
+
   try {
+    const productId = Array.isArray(req.params.id)
+      ? req.params.id[0]
+      : req.params.id
+
+    if (!productId) {
+      throw new HttpError(400, 'Product ID is required')
+    }
     const product = await prisma.product.findUnique({
-      where: { id: req.params.id },
+      where: { id: productId },
       include: { store: true },
     })
 
@@ -480,12 +490,24 @@ catalogRouter.post('/products/:id/notify', async (req, res, next) => {
   } catch (error) {
     next(error)
   }
-})
+},
+)
 
-catalogRouter.delete('/products/:id/notify', async (req, res, next) => {
+catalogRouter.delete(
+  '/products/:id/notify',
+  requireAuth,
+  requireRole('CUSTOMER', 'ADMIN', 'STAFF'),
+  async (req, res, next) => {
   try {
+    const productId = Array.isArray(req.params.id)
+      ? req.params.id[0]
+      : req.params.id
+
+    if (!productId) {
+      throw new HttpError(400, 'Product ID is required')
+    }
     const product = await prisma.product.findUnique({
-      where: { id: req.params.id },
+      where: { id: productId },
     })
 
     if (!product) {
@@ -506,4 +528,5 @@ catalogRouter.delete('/products/:id/notify', async (req, res, next) => {
   } catch (error) {
     next(error)
   }
-})
+},
+)

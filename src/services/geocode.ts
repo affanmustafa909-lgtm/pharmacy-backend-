@@ -1,4 +1,4 @@
-export interface GeocodedPlace {
+﻿export interface GeocodedPlace {
   displayName: string
   street: string
   subCity: string
@@ -42,7 +42,13 @@ interface NominatimItem {
 const NOMINATIM_BASE = (process.env.GEOCODER_BASE_URL || 'https://nominatim.openstreetmap.org').replace(/\/+$/, '')
 const HEADERS = {
   Accept: 'application/json',
+  'Accept-Language': 'en',
   'User-Agent': 'HeraPharmacyApp/1.0 (delivery-geocoder)',
+}
+
+function nominatimUrl(pathAndQuery: string) {
+  const joiner = pathAndQuery.includes('?') ? '&' : '?'
+  return `${NOMINATIM_BASE}${pathAndQuery}${joiner}accept-language=en`
 }
 
 function mapNominatim(item: NominatimItem): GeocodedPlace | null {
@@ -103,11 +109,21 @@ export function formatAddressLine(parts: {
   return composed || (parts.fallback?.trim() ?? '')
 }
 
-export async function searchPlaces(query: string, limit = 6): Promise<GeocodedPlace[]> {
+export async function searchPlaces(
+  query: string,
+  limit = 6,
+  options?: { countryCodes?: string },
+): Promise<GeocodedPlace[]> {
   const q = query.trim()
   if (q.length < 2) return []
 
-  const url = `${NOMINATIM_BASE}/search?format=jsonv2&addressdetails=1&limit=${Math.min(limit, 10)}&q=${encodeURIComponent(q)}`
+  const requestedCountry = options?.countryCodes?.trim().toLowerCase()
+  if (requestedCountry && requestedCountry !== 'pk') return []
+
+  const country = '&countrycodes=pk'
+  const url = nominatimUrl(
+    `/search?format=jsonv2&addressdetails=1&limit=${Math.min(limit, 10)}&q=${encodeURIComponent(q)}${country}`,
+  )
   try {
     const response = await fetch(url, {
       signal: AbortSignal.timeout(7000),
@@ -123,7 +139,9 @@ export async function searchPlaces(query: string, limit = 6): Promise<GeocodedPl
 
 export async function reverseGeocode(lat: number, lng: number): Promise<GeocodedPlace | null> {
   if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null
-  const url = `${NOMINATIM_BASE}/reverse?format=jsonv2&addressdetails=1&lat=${encodeURIComponent(String(lat))}&lon=${encodeURIComponent(String(lng))}`
+  const url = nominatimUrl(
+    `/reverse?format=jsonv2&addressdetails=1&lat=${encodeURIComponent(String(lat))}&lon=${encodeURIComponent(String(lng))}`,
+  )
   try {
     const response = await fetch(url, {
       signal: AbortSignal.timeout(7000),
@@ -137,6 +155,13 @@ export async function reverseGeocode(lat: number, lng: number): Promise<Geocoded
   }
 }
 
+function resolveCountryCodes(country?: string): 'pk' | null {
+  const value = String(country ?? '').trim().toLowerCase()
+  if (!value) return 'pk'
+  if (['pk', 'pak', 'pakistan'].includes(value) || value.includes('pakistan')) return 'pk'
+  return null
+}
+
 export async function geocodeStructuredAddress(parts: {
   street?: string
   subCity?: string
@@ -146,15 +171,24 @@ export async function geocodeStructuredAddress(parts: {
   country?: string
   line?: string
 }): Promise<GeocodedPlace | null> {
+  const countryCodes = resolveCountryCodes(parts.country)
+  if (!countryCodes) return null
+
+  const biasedLine =
+    countryCodes === 'pk' && parts.line && !/pakistan|karachi|lahore|islamabad/i.test(parts.line)
+      ? `${parts.line}, Pakistan`
+      : parts.line?.trim() ?? ''
   const queries = [
-    formatAddressLine(parts),
-    [parts.subCity, parts.city, parts.state, parts.country].filter(Boolean).join(', '),
-    [parts.city, parts.country].filter(Boolean).join(', '),
-    parts.line?.trim() ?? '',
+    formatAddressLine({ ...parts, country: parts.country || (countryCodes === 'pk' ? 'Pakistan' : parts.country) }),
+    [parts.subCity, parts.city, parts.state, parts.country || (countryCodes === 'pk' ? 'Pakistan' : '')]
+      .filter(Boolean)
+      .join(', '),
+    [parts.city, parts.country || (countryCodes === 'pk' ? 'Pakistan' : '')].filter(Boolean).join(', '),
+    biasedLine,
   ].filter((q, idx, arr) => q.length >= 2 && arr.indexOf(q) === idx)
 
   for (const query of queries) {
-    const results = await searchPlaces(query, 1)
+    const results = await searchPlaces(query, 1, countryCodes ? { countryCodes } : undefined)
     if (results.length > 0) return results[0]
   }
   return null
