@@ -23,7 +23,7 @@ import {
   recheckBuyAgain,
 } from '../services/orders.js'
 import { findNearbyStores } from '../services/nearbyStores.js'
-import { claimPaymentForCheckout } from '../services/payments.js'
+import { claimPaymentForCheckout, releasePaymentClaim } from '../services/payments.js'
 
 const itemsSchema = z
   .array(z.object({ productId: z.string().min(1), quantity: z.number().int().positive() }))
@@ -291,6 +291,15 @@ customerOrderRouter.post('/', async (req, res, next) => {
     let paymentTransactionId = body.paymentTransactionId
     let transactionId: string | null = null
 
+    const needsCardPayment = /debit card|credit card/i.test(body.paymentLabel)
+    if (needsCardPayment && !paymentTransactionId) {
+      throw new HttpError(
+        400,
+        'Complete TEST MODE card payment before placing this order',
+        'PAYMENT_REQUIRED',
+      )
+    }
+
     if (paymentTransactionId) {
       const quoted = await quoteOrder({
         ...body,
@@ -309,14 +318,22 @@ customerOrderRouter.post('/', async (req, res, next) => {
       transactionId = claimed.txn.transactionId
     }
 
-    const order = await placeOrder({
-      ...body,
-      paymentLabel,
-      paymentStatus,
-      paymentTransactionId,
-      customerId: req.user!.id,
-      customerEmail: req.user!.email,
-    })
+    let order
+    try {
+      order = await placeOrder({
+        ...body,
+        paymentLabel,
+        paymentStatus,
+        paymentTransactionId,
+        customerId: req.user!.id,
+        customerEmail: req.user!.email,
+      })
+    } catch (error) {
+      if (paymentTransactionId) {
+        await releasePaymentClaim(paymentTransactionId).catch(() => undefined)
+      }
+      throw error
+    }
 
     if (paymentTransactionId) {
       await prisma.paymentTransaction.update({
@@ -514,8 +531,13 @@ customerOrderRouter.get('/:number/tracking', async (req, res, next) => {
     const order = await prisma.order.findFirst({
       where: { number: req.params.number, customerId: req.user!.id },
       include: {
-        rider: true,
+        rider: { include: { user: { select: { profilePhoto: true } } } },
         store: { select: { id: true, name: true, mapLat: true, mapLng: true, address: true } },
+        activities: {
+          orderBy: { createdAt: 'asc' },
+          take: 40,
+          select: { id: true, label: true, detail: true, createdAt: true },
+        },
       },
     })
     if (!order) throw new HttpError(404, 'Order not found')
@@ -532,12 +554,24 @@ customerOrderRouter.get('/:number/tracking', async (req, res, next) => {
       status: order.status,
       deliveryType: order.deliveryType,
       addressLine: order.addressLine,
+      recipientName: order.recipientName || null,
+      recipientPhone: order.recipientPhone || null,
+      createdAt: order.createdAt.toISOString(),
+      deliveredAt: order.deliveredAt?.toISOString() ?? null,
+      assignmentStatus: order.riderId ? 'assigned' : 'unassigned',
+      activities: order.activities.map((row) => ({
+        id: row.id,
+        label: row.label,
+        detail: row.detail || '',
+        at: row.createdAt.toISOString(),
+      })),
       rider: order.rider
         ? {
             id: order.rider.id,
             name: order.rider.name,
             phone: order.rider.phone,
             vehicle: order.rider.vehicle,
+            profilePhoto: order.rider.user?.profilePhoto || null,
             latitude: freshest.hasCoords ? order.rider.lastLat : null,
             longitude: freshest.hasCoords ? order.rider.lastLng : null,
             recordedAt: recordedAt?.toISOString() ?? null,

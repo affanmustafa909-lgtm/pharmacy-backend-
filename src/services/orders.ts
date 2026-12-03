@@ -11,10 +11,30 @@ import { formatAddressLine as formatCustomerLine } from './deliveryAddress.js'
 import { geocodeStructuredAddress } from './geocode.js'
 import { codPayload, isCodPaymentLabel } from './cod.js'
 import { dec, money } from './money.js'
-import { attachPaymentToCheckout, claimPaymentForCheckout } from './payments.js'
+import {
+  attachPaymentToCheckout,
+  claimPaymentForCheckout,
+  releasePaymentClaim,
+} from './payments.js'
 import { findAssignedRiderForStore } from './riders.js'
 
 export type DeliveryType = 'standard' | 'express' | 'pickup'
+
+const ORDER_NUMBER_BASE = 10480
+
+/** Allocate the next RX-* number from the highest existing value (never reuse after deletes). */
+export async function allocateNextOrderNumber(
+  tx: Prisma.TransactionClient | typeof prisma = prisma,
+): Promise<string> {
+  const rows = await tx.$queryRaw<Array<{ max: number | null }>>`
+    SELECT MAX(CAST(SUBSTRING(number FROM 4) AS INTEGER)) AS max
+    FROM "Order"
+    WHERE number ~ '^RX-[0-9]+$'
+  `
+  const max = rows[0]?.max
+  const next = Math.max(ORDER_NUMBER_BASE, typeof max === 'number' ? max : ORDER_NUMBER_BASE) + 1
+  return `RX-${next}`
+}
 
 export function toRule(rule: ChargeRule): ChargeRuleInput {
   return {
@@ -285,6 +305,14 @@ export async function placeOrder(input: {
   }
   input.customerId = customer.id
   const quoted = await quoteOrder({ ...input, enforceRx: true })
+  const isCardLabel = /debit card|credit card/i.test(input.paymentLabel)
+  if (isCardLabel && !input.paymentTransactionId) {
+    throw new HttpError(
+      400,
+      'Complete TEST MODE card payment before placing this order',
+      'PAYMENT_REQUIRED',
+    )
+  }
   const paymentStatus = input.paymentStatus === 'unpaid' ? 'unpaid' : 'paid'
 
   // Assign an active rider when available; otherwise leave waiting for assignment.
@@ -301,8 +329,8 @@ export async function placeOrder(input: {
       })
       if (updated.count !== 1) throw new HttpError(409, `${line.product.name} just sold out`)
     }
-    const count = await tx.order.count()
-    const number = `RX-${10480 + count + 1}`
+    // Never reuse RX numbers after deletes — recycled numbers collide with rider inbox history.
+    const number = await allocateNextOrderNumber(tx)
     for (const line of quoted.lines) {
       const existingMove = await tx.stockMovement.findFirst({
         where: { orderNumber: number, productId: line.product.id, reason: 'order_fulfillment' },
@@ -592,7 +620,12 @@ export function mapOrderDetail(order: {
   deliveryOtpVerifiedAt?: Date | null
   deliveryOtpExpiresAt?: Date | null
   deliveredAt?: Date | null
-  deliveryProofs?: Array<{ id: string; createdAt: Date }>
+  deliveryProofs?: Array<{
+    id: string
+    createdAt: Date
+    mimeType?: string
+    byteSize?: number
+  }>
   items: Array<{
     name: string
     sku: string
@@ -668,6 +701,12 @@ export function mapOrderDetail(order: {
       proofCount: order.deliveryProofs?.length ?? 0,
       deliveredAt: order.deliveredAt?.toISOString() ?? null,
     },
+    deliveryProofs: (order.deliveryProofs ?? []).map((proof) => ({
+      id: proof.id,
+      createdAt: proof.createdAt.toISOString(),
+      mimeType: proof.mimeType || 'image/jpeg',
+      byteSize: proof.byteSize ?? 0,
+    })),
     addressLine: order.addressLine,
     recipientName: String(order.recipientName ?? '').trim() || null,
     recipientPhone: String(order.recipientPhone ?? '').trim() || null,
@@ -1042,6 +1081,9 @@ export async function placeMultiStoreCheckout(input: {
     // Leave a successful simulated payment reusable when no orders were created.
     if (orders.length === 0) {
       await prisma.checkoutGroup.delete({ where: { id: group.id } }).catch(() => undefined)
+      if (paymentTransactionId) {
+        await releasePaymentClaim(paymentTransactionId).catch(() => undefined)
+      }
     }
     throw error
   }

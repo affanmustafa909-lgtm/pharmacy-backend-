@@ -383,6 +383,14 @@ model Rider {
   lastLat              Float?
   lastLng              Float?
   lastLocationAt       DateTime?
+  /** Rider app availability (GPS / assignment readiness). Distinct from admin `active`. */
+  isOnline             Boolean              @default(false)
+  /** Temporary pause — signed in but not receiving auto-assignments; GPS paused. */
+  onBreak              Boolean              @default(false)
+  address              String               @default("")
+  vehicleRegistration  String               @default("")
+  emergencyContact     String               @default("")
+  emergencyPhone       String               @default("")
   createdAt            DateTime             @default(now())
   orders               Order[]
   notifications        RiderNotification[]
@@ -393,6 +401,7 @@ model Rider {
   @@index([storeId, active])
   @@index([storeId, isPrimary])
   @@index([approvalStatus, createdAt])
+  @@index([isOnline, active])
 }
 
 model RiderNotification {

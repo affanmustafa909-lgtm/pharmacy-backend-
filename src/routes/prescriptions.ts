@@ -6,6 +6,7 @@ import multer from 'multer'
 import { Prisma } from '@prisma/client'
 import { z } from 'zod'
 import { HttpError } from '../lib/http.js'
+import { resolveUploadPath, sendPrivateFile } from '../lib/privateUpload.js'
 import { prisma } from '../lib/prisma.js'
 import { requireAuth, requireRole } from '../middleware/auth.js'
 import {
@@ -111,7 +112,8 @@ function mapPrescription(item: {
     medicineName: item.medicineName,
     prescriber: item.prescriber,
     quantity: item.quantity,
-    imageUrl: item.imageUrl,
+    // Authenticated download path — public /uploads/prescriptions is blocked.
+    imageUrl: item.imageUrl ? `/prescriptions/${encodeURIComponent(item.number)}/image` : '',
     imageHash: item.imageHash ?? '',
     imageReadable: item.imageReadable ?? true,
     scannedText: item.scannedText,
@@ -217,6 +219,20 @@ prescriptionRouter.post('/match', async (req, res, next) => {
     })
   } catch (error) {
     next(error instanceof z.ZodError ? new HttpError(400, 'Check medicine details') : error)
+  }
+})
+
+prescriptionRouter.get('/:number/image', async (req, res, next) => {
+  try {
+    const item = await prisma.prescription.findFirst({
+      where: { number: req.params.number, customerId: req.user!.id },
+      select: { imageUrl: true, number: true },
+    })
+    if (!item?.imageUrl) throw new HttpError(404, 'Prescription image not found')
+    const absolute = resolveUploadPath(item.imageUrl, uploadDir)
+    sendPrivateFile(res, absolute, `${item.number}.jpg`)
+  } catch (error) {
+    next(error)
   }
 })
 

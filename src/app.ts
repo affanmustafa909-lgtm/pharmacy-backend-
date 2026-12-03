@@ -28,11 +28,12 @@ export function createApp() {
   app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }))
   app.use(cors({ origin: true }))
   app.use(express.json({ limit: '1mb' }))
-  // Prescription photos are private: browsers and shared caches must not keep them.
-  app.use('/uploads/prescriptions', (_req, res, next) => {
-    res.setHeader('Cache-Control', 'private, no-store')
-    res.setHeader('X-Robots-Tag', 'noindex')
-    next()
+  // Prescription photos and rider ID/license docs are private — authenticated download routes only.
+  app.use('/uploads/prescriptions', (_req, res) => {
+    res.status(403).json({ message: 'Prescription images require an authenticated download route' })
+  })
+  app.use('/uploads/riders', (_req, res) => {
+    res.status(403).json({ message: 'Rider documents require an authenticated download route' })
   })
   // Delivery proofs live under private/ and are only streamed via authenticated routes.
   app.use('/uploads/delivery-proofs', (_req, res) => {

@@ -251,6 +251,9 @@ export async function simulateCardPayment(input: {
   return { ...mapTxn(created), reused: false as const }
 }
 
+/** Marker written atomically so two checkouts cannot claim the same succeeded txn. */
+export const PAYMENT_CLAIM_PENDING = '__pending_claim__'
+
 /** Ensures a successful simulated payment can be attached to a new checkout exactly once. */
 export async function claimPaymentForCheckout(input: {
   customerId: string
@@ -258,28 +261,60 @@ export async function claimPaymentForCheckout(input: {
   expectedAmount: number
   paymentLabel: string
 }) {
-  const txn = await prisma.paymentTransaction.findUnique({
-    where: { id: input.paymentTransactionId },
-    include: { checkoutGroup: true, orders: true },
+  return prisma.$transaction(async (tx) => {
+    const existing = await tx.paymentTransaction.findUnique({
+      where: { id: input.paymentTransactionId },
+      include: { checkoutGroup: true, orders: true },
+    })
+    if (!existing || existing.customerId !== input.customerId) {
+      throw new HttpError(404, 'Payment not found', 'PAYMENT_NOT_FOUND')
+    }
+    if (existing.status !== 'succeeded') {
+      throw new HttpError(409, 'Payment was not successful. Retry with another card.', 'PAYMENT_NOT_SUCCESS')
+    }
+    if (
+      existing.checkoutGroup ||
+      existing.orders.length > 0 ||
+      (existing.orderNumber && existing.orderNumber !== PAYMENT_CLAIM_PENDING)
+    ) {
+      throw new HttpError(409, 'This payment was already used for an order', 'PAYMENT_ALREADY_USED')
+    }
+    if (Math.abs(money(existing.amount) - input.expectedAmount) > 0.01) {
+      throw new HttpError(
+        409,
+        `Payment amount ${money(existing.amount).toFixed(2)} does not match order total ${input.expectedAmount.toFixed(2)}`,
+        'PAYMENT_AMOUNT_MISMATCH',
+      )
+    }
+
+    const reserved = await tx.paymentTransaction.updateMany({
+      where: {
+        id: existing.id,
+        customerId: input.customerId,
+        status: 'succeeded',
+        orderNumber: '',
+      },
+      data: { orderNumber: PAYMENT_CLAIM_PENDING },
+    })
+    if (reserved.count !== 1) {
+      throw new HttpError(409, 'This payment was already used for an order', 'PAYMENT_ALREADY_USED')
+    }
+
+    const txn = await tx.paymentTransaction.findUniqueOrThrow({
+      where: { id: existing.id },
+      include: { checkoutGroup: true, orders: true },
+    })
+    const label = METHOD_LABEL[txn.method as CardMethod] || input.paymentLabel
+    return { txn, paymentLabel: label }
   })
-  if (!txn || txn.customerId !== input.customerId) {
-    throw new HttpError(404, 'Payment not found', 'PAYMENT_NOT_FOUND')
-  }
-  if (txn.status !== 'succeeded') {
-    throw new HttpError(409, 'Payment was not successful. Retry with another card.', 'PAYMENT_NOT_SUCCESS')
-  }
-  if (txn.checkoutGroup || txn.orders.length > 0 || txn.orderNumber) {
-    throw new HttpError(409, 'This payment was already used for an order', 'PAYMENT_ALREADY_USED')
-  }
-  if (Math.abs(money(txn.amount) - input.expectedAmount) > 0.01) {
-    throw new HttpError(
-      409,
-      `Payment amount ${money(txn.amount).toFixed(2)} does not match order total ${input.expectedAmount.toFixed(2)}`,
-      'PAYMENT_AMOUNT_MISMATCH',
-    )
-  }
-  const label = METHOD_LABEL[txn.method as CardMethod] || input.paymentLabel
-  return { txn, paymentLabel: label }
+}
+
+/** Clears an unused pending claim so the simulated payment can be retried. */
+export async function releasePaymentClaim(paymentTransactionId: string) {
+  await prisma.paymentTransaction.updateMany({
+    where: { id: paymentTransactionId, orderNumber: PAYMENT_CLAIM_PENDING },
+    data: { orderNumber: '' },
+  })
 }
 
 export async function attachPaymentToCheckout(input: {
