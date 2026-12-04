@@ -7,6 +7,7 @@ export async function findAssignedRiderForStore(storeId: string) {
     storeId,
     active: true,
     approvalStatus: 'approved' as const,
+    isOnline: true,
     onBreak: false,
   }
   const primary = await prisma.rider.findFirst({

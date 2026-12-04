@@ -257,7 +257,7 @@ export async function buildRiderEarnings(
 
 export async function buildRiderHistory(
   riderId: string,
-  riderName: string,
+  _riderName: string,
   options: { status?: string; from?: string; to?: string },
 ) {
   const status = (options.status || 'all').toLowerCase()
@@ -315,13 +315,13 @@ export async function buildRiderHistory(
     take: 100,
   })
 
-  // Declines clear riderId — recover via activity actor match (existing workflow).
+  // Declines clear riderId — recover via tagged actor `[rider:<id>] …` (name-only match leaked across riders).
   let declined: typeof owned = []
   if (status === 'all' || status === 'rejected') {
     const declineActs = await prisma.orderActivity.findMany({
       where: {
         label: 'Rider declined assignment',
-        actor: riderName,
+        actor: { startsWith: `[rider:${riderId}]` },
         ...(from || to
           ? {
               createdAt: {

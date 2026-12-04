@@ -380,10 +380,22 @@ riderRouter.post(
         idDocumentUrl?: string
         licenseDocumentUrl?: string
         vehicleDocumentUrl?: string
+        approvalStatus?: 'pending'
+        active?: boolean
+        isOnline?: boolean
+        onBreak?: boolean
       } = {}
       if (idDoc) data.idDocumentUrl = `/uploads/riders/${idDoc.filename}`
       if (licenseDoc) data.licenseDocumentUrl = `/uploads/riders/${licenseDoc.filename}`
       if (vehicleDoc) data.vehicleDocumentUrl = `/uploads/riders/${vehicleDoc.filename}`
+
+      // ID/license replacements require re-approval so stale approved docs cannot stay assignable.
+      if (idDoc || licenseDoc) {
+        data.approvalStatus = 'pending'
+        data.active = false
+        data.isOnline = false
+        data.onBreak = false
+      }
 
       await prisma.rider.update({ where: { id: rider.id }, data })
       await prisma.notice.create({
@@ -398,7 +410,10 @@ riderRouter.post(
       const refreshed = await loadFullRiderProfile(req.user!.id)
       res.json({
         rider: mapRiderProfile(refreshed),
-        message: 'Documents saved. Admin can review them in Rider Management.',
+        message:
+          idDoc || licenseDoc
+            ? 'Documents saved. Your account is pending admin re-approval before new assignments.'
+            : 'Documents saved. Admin can review them in Rider Management.',
       })
     } catch (error) {
       next(error)
@@ -514,6 +529,9 @@ riderRouter.post('/orders/:number/messages', async (req, res, next) => {
     const rider = await resolveRider(req)
     const body = z.object({ body: z.string().trim().min(1).max(500) }).parse(req.body)
     const order = await loadRiderOrder(String(req.params.number), rider.id)
+    if (!['placed', 'preparing', 'out_for_delivery'].includes(order.status)) {
+      throw new HttpError(409, 'Chat is closed for completed or cancelled orders')
+    }
     const message = await postOrderMessage({
       orderId: order.id,
       orderNumber: order.number,
@@ -637,7 +655,8 @@ riderRouter.post('/orders/:number/reject', async (req, res, next) => {
         orderId: order.id,
         label: 'Rider declined assignment',
         detail: body.reason,
-        actor: rider.name,
+        // Tag rider id so declined history stays owned after riderId is cleared.
+        actor: `[rider:${rider.id}] ${rider.name}`,
       },
     })
 
@@ -1101,18 +1120,22 @@ riderRouter.post('/push-token', async (req, res, next) => {
       .parse(req.body)
 
     const platform = body.platform ?? 'android'
-    const saved = await prisma.riderDeviceToken.upsert({
-      where: { token: body.token },
-      create: {
-        riderId: rider.id,
-        token: body.token,
-        platform,
-      },
-      update: {
-        riderId: rider.id,
-        platform,
-      },
-    })
+    const existing = await prisma.riderDeviceToken.findUnique({ where: { token: body.token } })
+    if (existing && existing.riderId !== rider.id) {
+      throw new HttpError(409, 'This device token is already registered to another rider', 'PUSH_TOKEN_OWNED')
+    }
+    const saved = existing
+      ? await prisma.riderDeviceToken.update({
+          where: { token: body.token },
+          data: { platform },
+        })
+      : await prisma.riderDeviceToken.create({
+          data: {
+            riderId: rider.id,
+            token: body.token,
+            platform,
+          },
+        })
 
     res.json({
       ok: true,

@@ -51,7 +51,7 @@ export async function issueDeliveryOtp(input: {
   })
   if (!existing) throw new HttpError(404, 'Order not found')
   if (existing.deliveryOtpVerifiedAt) {
-    throw new HttpError(409, 'Delivery OTP was already verified for this order')
+    throw new HttpError(409, 'Delivery OTP was already verified for this order', 'OTP_ALREADY_VERIFIED')
   }
   if (
     existing.deliveryOtpSentAt &&
@@ -64,8 +64,12 @@ export async function issueDeliveryOtp(input: {
   const now = new Date()
   const expiresAt = new Date(now.getTime() + OTP_TTL_MS)
 
-  await prisma.order.update({
-    where: { id: input.orderId },
+  const locked = await prisma.order.updateMany({
+    where: {
+      id: input.orderId,
+      status: 'out_for_delivery',
+      deliveryOtpVerifiedAt: null,
+    },
     data: {
       deliveryOtpHash: hashDeliveryOtp(input.orderId, code),
       deliveryOtpExpiresAt: expiresAt,
@@ -74,6 +78,9 @@ export async function issueDeliveryOtp(input: {
       deliveryOtpVerifiedAt: null,
     },
   })
+  if (locked.count !== 1) {
+    throw new HttpError(409, 'Order changed before the OTP could be issued', 'OTP_CONFLICT')
+  }
 
   // Customer in-app notification is the configured delivery channel.
   // Do not put the OTP in structured `data` (may be forwarded to push payloads).
