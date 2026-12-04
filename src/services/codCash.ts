@@ -208,6 +208,9 @@ export async function reconcileCodSubmission(input: {
       if (locked.count !== 1) {
         throw new HttpError(409, 'This submission was already reconciled', 'COD_ALREADY_RECONCILED')
       }
+      const orderNumbers = submission.items.map((item) => item.orderNumber)
+      // Free orders so the rider can rebuild a corrected cash bag; keep submission + reconciliation audit.
+      await tx.codCashSubmissionItem.deleteMany({ where: { submissionId: submission.id } })
       const reconciliation = await tx.codReconciliation.create({
         data: {
           submissionId: submission.id,
@@ -230,7 +233,7 @@ export async function reconcileCodSubmission(input: {
         note: reconciliation.note,
         reconciledAt: reconciliation.createdAt.toISOString(),
         adminName: reconciliation.admin.name,
-        orderNumbers: submission.items.map((item) => item.orderNumber),
+        orderNumbers,
       }
     }
 

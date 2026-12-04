@@ -77,17 +77,28 @@ before(async () => {
   assert.ok(alex, 'Alex Rider seed required for City Pharmacy')
   alexRiderId = alex.id
 
-  // Ensure Alex remains selectable for assignment.
+  // Ensure Alex remains selectable for assignment (online, not on break, primary).
   if (!alex.isPrimary) {
     await prisma.rider.updateMany({
       where: { storeId: cityStoreId, isPrimary: true },
       data: { isPrimary: false },
     })
-    await prisma.rider.update({ where: { id: alex.id }, data: { isPrimary: true } })
   }
+  await prisma.rider.update({
+    where: { id: alex.id },
+    data: { isPrimary: true, isOnline: true, onBreak: false },
+  })
 
   const assigned = await findAssignedRiderForStore(cityStoreId)
   assert.equal(assigned?.id, alexRiderId)
+
+  // Offline riders must not receive new auto-assignments.
+  await prisma.rider.update({ where: { id: alex.id }, data: { isOnline: false } })
+  assert.equal(await findAssignedRiderForStore(cityStoreId), null)
+  await prisma.rider.update({
+    where: { id: alex.id },
+    data: { isOnline: true, onBreak: false },
+  })
 
   customer = await prisma.user.create({
     data: {

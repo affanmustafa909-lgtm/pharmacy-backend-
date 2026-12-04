@@ -4,3 +4,10 @@ dist
 *.log
 uploads/**/*
 !uploads/.gitkeep
+
+private/
+eng.traineddata
+tmp-*.mjs
+*.out.json
+*.out.txt
+

@@ -8,13 +8,19 @@ import type { ChargeKind, PercentBase, Prisma } from '@prisma/client'
 import { assertChargeRule } from '../domain/charges.js'
 import { isExpired, isValidExpiry, normalizeExpiry } from '../lib/expiry.js'
 import { HttpError, pageParams } from '../lib/http.js'
+import { resolveUploadPath, sendPrivateFile } from '../lib/privateUpload.js'
 import { prisma } from '../lib/prisma.js'
 import { requireAuth, requireRole } from '../middleware/auth.js'
 import { dec, money } from '../services/money.js'
 import { normalizeMobileConfig } from '../services/mobileConfig.js'
 import { listAdminCodSubmissions, reconcileCodSubmission } from '../services/codCash.js'
-import { resolveProofFile } from '../services/deliveryProof.js'
-import { notifyCustomer, notifyRiderInbox } from '../services/notifications.js'
+import { assertOtpReadyForDelivery } from '../services/deliveryOtp.js'
+import { assertProofReadyForDelivery, resolveProofFile } from '../services/deliveryProof.js'
+import {
+  notifyCustomer,
+  notifyRiderInbox,
+  revokeActionableRiderOrderNotifications,
+} from '../services/notifications.js'
 import { assertStatusTransition } from '../services/orderStatus.js'
 import {
   accessibleStoreIds,
@@ -1060,11 +1066,16 @@ adminRouter.delete('/charge-rules/:id', async (req, res, next) => {
   }
 })
 
+const riderDocDir = path.resolve('uploads/riders')
+
 async function mapRidersWithAssignments<
   T extends {
     id: string
     store?: { id: string; name: string } | null
     user?: { email?: string | null; phone?: string | null } | null
+    idDocumentUrl?: string | null
+    licenseDocumentUrl?: string | null
+    vehicleDocumentUrl?: string | null
   },
 >(riders: T[]) {
   const ids = riders.map((rider) => rider.id)
@@ -1102,11 +1113,15 @@ async function mapRidersWithAssignments<
 
   return riders.map((rider) => {
     const current = currentByRider.get(rider.id) ?? null
+    const docBase = `/admin/riders/${encodeURIComponent(rider.id)}/documents`
     return {
       ...rider,
       email: rider.user?.email ?? '',
       preferredStoreName: rider.store?.name ?? null,
       storeName: rider.store?.name ?? null,
+      idDocumentUrl: rider.idDocumentUrl ? `${docBase}/id` : '',
+      licenseDocumentUrl: rider.licenseDocumentUrl ? `${docBase}/license` : '',
+      vehicleDocumentUrl: rider.vehicleDocumentUrl ? `${docBase}/vehicle` : '',
       currentOrderNumber: current?.number ?? null,
       currentOrderStatus: current?.status ?? null,
       currentOrderAddress: current?.addressLine ?? null,
@@ -1132,11 +1147,16 @@ adminRouter.get('/riders', async (req, res, next) => {
     /** Application inbox / directory: filter by approval status (optionally scoped to a store). */
     if (statusFilter) {
       if (storeId) await assertStoreAccess(req.user!, storeId)
+      const allowed = storeId ? null : await accessibleStoreIds(req.user!)
 
       const riders = await prisma.rider.findMany({
         where: {
           ...(statusFilter === 'all' ? {} : { approvalStatus: statusFilter }),
-          ...(storeId ? { storeId } : {}),
+          ...(storeId
+            ? { storeId }
+            : allowed
+              ? { storeId: { in: allowed.length ? allowed : ['__none__'] } }
+              : {}),
         },
         include: {
           store: { select: { id: true, name: true } },
@@ -1163,6 +1183,33 @@ adminRouter.get('/riders', async (req, res, next) => {
     })
 
     res.json({ riders: await mapRidersWithAssignments(riders) })
+  } catch (error) {
+    next(error)
+  }
+})
+
+adminRouter.get('/riders/:id/documents/:kind', async (req, res, next) => {
+  try {
+    const kind = String(req.params.kind || '').toLowerCase()
+    if (kind !== 'id' && kind !== 'license' && kind !== 'vehicle') {
+      throw new HttpError(404, 'Document not found')
+    }
+    const rider = await prisma.rider.findUnique({ where: { id: req.params.id } })
+    if (!rider) throw new HttpError(404, 'Rider not found')
+    if (rider.storeId) {
+      await assertStoreAccess(req.user!, rider.storeId)
+    } else if (req.user!.role !== 'ADMIN') {
+      throw new HttpError(403, 'Only an admin can view unassigned rider applications')
+    }
+    const stored =
+      kind === 'id'
+        ? rider.idDocumentUrl
+        : kind === 'license'
+          ? rider.licenseDocumentUrl
+          : rider.vehicleDocumentUrl
+    if (!stored) throw new HttpError(404, 'Document not found')
+    const absolute = resolveUploadPath(stored, riderDocDir)
+    sendPrivateFile(res, absolute, `${rider.id}-${kind}`)
   } catch (error) {
     next(error)
   }
@@ -1560,7 +1607,11 @@ adminRouter.post('/orders/:number/status', async (req, res, next) => {
 
     const order = await prisma.order.findUnique({
       where: { number: req.params.number },
-      include: { store: true, items: true },
+      include: {
+        store: true,
+        items: true,
+        deliveryProofs: { select: { id: true } },
+      },
     })
 
     if (!order) throw new HttpError(404, 'Order not found')
@@ -1573,7 +1624,18 @@ adminRouter.post('/orders/:number/status', async (req, res, next) => {
       throw new HttpError(403, 'Your role cannot update orders')
     }
 
+    if (order.status === body.status) {
+      throw new HttpError(409, `Order is already ${body.status.replaceAll('_', ' ')}`, 'STATUS_UNCHANGED')
+    }
+
     assertStatusTransition(order.deliveryType, order.status, body.status)
+
+    // Same delivery-completion gates as the rider deliver path (env-driven).
+    // No undocumented admin bypass — incomplete OTP/POD must be completed first.
+    if (body.status === 'delivered' && order.deliveryType !== 'pickup') {
+      assertOtpReadyForDelivery(order)
+      assertProofReadyForDelivery(order.id, order.deliveryProofs.length)
+    }
 
     if (
       body.status === 'cancelled' &&
@@ -1598,6 +1660,7 @@ adminRouter.post('/orders/:number/status', async (req, res, next) => {
       where: { id: order.id, status: order.status },
       data: {
         status: body.status,
+        ...(body.status === 'delivered' ? { deliveredAt: new Date() } : {}),
         ...(body.cancelReason != null
           ? { cancelReason: body.cancelReason }
           : {}),
@@ -1612,7 +1675,18 @@ adminRouter.post('/orders/:number/status', async (req, res, next) => {
                 : 'partially_refunded',
             }
           : markCodCollected
-            ? { paymentStatus: 'paid' }
+            ? {
+                paymentStatus: 'paid' as const,
+                // Keep COD wallet ops consistent with the rider deliver path.
+                codCollectedAmount:
+                  order.codCollectedAmount ??
+                  order.codExpectedAmount ??
+                  order.total,
+                codCollectedAt: order.codCollectedAt ?? new Date(),
+                codCollectionNote:
+                  order.codCollectionNote?.trim() ||
+                  'Collected / confirmed by admin on status update',
+              }
             : {}),
       },
     })
@@ -1715,11 +1789,18 @@ adminRouter.post('/orders/:number/assign-rider', async (req, res, next) => {
     if (order.deliveryType === 'pickup') {
       throw new HttpError(400, 'Pickup orders are not assigned to riders')
     }
-    const assignableStatuses = ['placed', 'preparing', 'out_for_delivery'] as const
+    // Delivery can still need a rider after pharmacy readiness / pickup stages.
+    const assignableStatuses = [
+      'placed',
+      'preparing',
+      'ready_for_pickup',
+      'collected',
+      'out_for_delivery',
+    ] as const
     if (!assignableStatuses.includes(order.status as (typeof assignableStatuses)[number])) {
       throw new HttpError(
         400,
-        'Only active delivery orders (placed, preparing, or out for delivery) can be assigned',
+        'Only active delivery orders can be assigned a rider',
       )
     }
 
@@ -1770,6 +1851,10 @@ adminRouter.post('/orders/:number/assign-rider', async (req, res, next) => {
         actor: req.user!.name,
       },
     })
+
+    if (previousRiderId && previousRiderId !== rider.id) {
+      await revokeActionableRiderOrderNotifications(previousRiderId, order.number).catch(() => undefined)
+    }
 
     await notifyRiderInbox({
       riderId: rider.id,
@@ -2092,6 +2177,21 @@ adminRouter.get('/orders/:number/delivery-proofs/:proofId', async (req, res, nex
     res.setHeader('Cache-Control', 'private, no-store')
     res.type(proof.mimeType)
     res.sendFile(fullPath)
+  } catch (error) {
+    next(error)
+  }
+})
+
+adminRouter.get('/prescriptions/:number/image', async (req, res, next) => {
+  try {
+    const item = await prisma.prescription.findUnique({
+      where: { number: req.params.number },
+      select: { number: true, imageUrl: true, storeId: true },
+    })
+    if (!item?.imageUrl) throw new HttpError(404, 'Prescription image not found')
+    await assertStoreAccess(req.user!, item.storeId)
+    const absolute = resolveUploadPath(item.imageUrl, path.resolve('uploads/prescriptions'))
+    sendPrivateFile(res, absolute, `${item.number}.jpg`)
   } catch (error) {
     next(error)
   }

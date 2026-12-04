@@ -492,18 +492,15 @@ authRouter.post('/login', async (req, res, next) => {
     )
   }
 })
-/** Reconnects the mobile demo app to the primary saved customer account even if its email was edited. */
-authRouter.post('/customer-bootstrap', async (_req, res, next) => {
-  try {
-    const user = await prisma.user.findFirst({
-      where: { role: 'CUSTOMER' },
-      orderBy: { createdAt: 'asc' },
-    })
-    if (!user) throw new HttpError(404, 'Customer account not found')
-    res.json(await buildUserPayload(user))
-  } catch (error) {
-    next(error)
-  }
+/**
+ * Legacy unauthenticated customer JWT mint — disabled.
+ * Use POST /auth/login or /auth/register. Kept as 404 so old clients fail closed.
+ */
+authRouter.post('/customer-bootstrap', (_req, res) => {
+  res.status(404).json({
+    message: 'Customer bootstrap is disabled. Sign in with email and password.',
+    code: 'BOOTSTRAP_DISABLED',
+  })
 })
 
 authRouter.post('/store-context', requireAuth, async (req, res, next) => {

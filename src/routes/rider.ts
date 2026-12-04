@@ -1,6 +1,9 @@
 import { Router, type Request } from 'express'
+import fs from 'node:fs'
+import path from 'node:path'
 import { z } from 'zod'
 import { HttpError } from '../lib/http.js'
+import { checkPassword, hashPassword } from '../lib/auth.js'
 import { prisma } from '../lib/prisma.js'
 import { requireAuth, requireRole } from '../middleware/auth.js'
 import multer from 'multer'
@@ -18,14 +21,53 @@ import {
 } from '../services/deliveryProof.js'
 import { assertStatusTransition } from '../services/orderStatus.js'
 import { mapOrderDetail } from '../services/orders.js'
-import { notifyCustomer } from '../services/notifications.js'
+import {
+  listScopedRiderNotifications,
+  notifyCustomer,
+  revokeActionableRiderOrderNotifications,
+} from '../services/notifications.js'
 import { listOrderMessages, postOrderMessage } from '../services/orderMessages.js'
 import { dec, money } from '../services/money.js'
+import {
+  buildRiderDashboard,
+  buildRiderEarnings,
+  buildRiderHistory,
+  mapRiderProfile,
+  type EarningsRange,
+} from '../services/riderOps.js'
 import { loadRiderOrder, requireRiderForUser } from '../services/riders.js'
+import { writeAudit } from '../services/permissions.js'
 
 const proofUpload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 5 * 1024 * 1024 },
+})
+
+const profilePhotoDir = path.resolve('uploads/profiles')
+const riderDocDir = path.resolve('uploads/riders')
+fs.mkdirSync(profilePhotoDir, { recursive: true })
+fs.mkdirSync(riderDocDir, { recursive: true })
+
+const profilePhotoUpload = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, profilePhotoDir),
+    filename: (_req, file, cb) => {
+      const ext = path.extname(file.originalname || '').toLowerCase() || '.jpg'
+      cb(null, `rider-${Date.now()}-${Math.random().toString(36).slice(2)}${ext}`)
+    },
+  }),
+  limits: { fileSize: 5 * 1024 * 1024 },
+})
+
+const riderDocUpload = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, riderDocDir),
+    filename: (_req, file, cb) => {
+      const ext = path.extname(file.originalname || '').toLowerCase() || '.jpg'
+      cb(null, `doc-${Date.now()}-${Math.random().toString(36).slice(2)}${ext}`)
+    },
+  }),
+  limits: { fileSize: 8 * 1024 * 1024 },
 })
 
 export const riderRouter = Router()
@@ -36,25 +78,348 @@ async function resolveRider(req: Request) {
   return requireRiderForUser(req.user!.id)
 }
 
+async function loadFullRiderProfile(userId: string) {
+  const rider = await prisma.rider.findFirst({
+    where: { userId },
+    include: {
+      store: { select: { name: true, address: true, phone: true } },
+      user: { select: { email: true, profilePhoto: true, createdAt: true, phone: true } },
+    },
+  })
+  if (!rider) throw new HttpError(403, 'No rider profile is linked to this account')
+  return rider
+}
+
 riderRouter.get('/me', async (req, res, next) => {
   try {
-    const rider = await resolveRider(req)
-    res.json({
-      rider: {
-        id: rider.id,
-        name: rider.name,
-        phone: rider.phone,
-        vehicle: rider.vehicle,
-        storeId: rider.storeId,
-        storeName: rider.store?.name ?? '',
-        storeAddress: rider.store?.address ?? '',
-        isPrimary: rider.isPrimary,
-      },
-    })
+    await resolveRider(req)
+    const rider = await loadFullRiderProfile(req.user!.id)
+    res.json({ rider: mapRiderProfile(rider) })
   } catch (error) {
     next(error)
   }
 })
+
+riderRouter.get('/dashboard', async (req, res, next) => {
+  try {
+    const rider = await resolveRider(req)
+    if (!rider.storeId) throw new HttpError(403, 'Your rider account is not assigned to a pharmacy yet')
+    const dashboard = await buildRiderDashboard(rider.id, rider.storeId)
+    res.json({ dashboard })
+  } catch (error) {
+    next(error)
+  }
+})
+
+riderRouter.get('/earnings', async (req, res, next) => {
+  try {
+    const rider = await resolveRider(req)
+    const range = String(req.query.range || 'month') as EarningsRange
+    const allowed: EarningsRange[] = ['today', 'yesterday', 'week', 'month', 'lifetime', 'custom']
+    if (!allowed.includes(range)) throw new HttpError(400, 'Invalid earnings range')
+    try {
+      const earnings = await buildRiderEarnings(
+        rider.id,
+        range,
+        req.query.from ? String(req.query.from) : undefined,
+        req.query.to ? String(req.query.to) : undefined,
+      )
+      res.json({ earnings })
+    } catch (error) {
+      throw error instanceof Error && /Custom range/.test(error.message)
+        ? new HttpError(400, error.message)
+        : error
+    }
+  } catch (error) {
+    next(error)
+  }
+})
+
+riderRouter.get('/history', async (req, res, next) => {
+  try {
+    const rider = await resolveRider(req)
+    const history = await buildRiderHistory(rider.id, rider.name, {
+      status: req.query.status ? String(req.query.status) : 'all',
+      from: req.query.from ? String(req.query.from) : undefined,
+      to: req.query.to ? String(req.query.to) : undefined,
+    })
+    res.json(history)
+  } catch (error) {
+    next(error)
+  }
+})
+
+riderRouter.patch('/availability', async (req, res, next) => {
+  try {
+    const rider = await resolveRider(req)
+    const body = z
+      .object({
+        online: z.boolean().optional(),
+        onBreak: z.boolean().optional(),
+      })
+      .refine((value) => value.online !== undefined || value.onBreak !== undefined, {
+        message: 'Send online and/or onBreak',
+      })
+      .parse(req.body)
+
+    const data: { isOnline?: boolean; onBreak?: boolean } = {}
+    if (body.online !== undefined) {
+      data.isOnline = body.online
+      // Going fully offline always clears break.
+      if (!body.online) data.onBreak = false
+    }
+    if (body.onBreak !== undefined) {
+      data.onBreak = body.onBreak
+      // Break implies signed-in presence (online flag true) but GPS stays paused in the app.
+      if (body.onBreak) data.isOnline = true
+    }
+
+    const updated = await prisma.rider.update({
+      where: { id: rider.id },
+      data,
+      select: { id: true, isOnline: true, onBreak: true },
+    })
+    res.json({
+      ok: true,
+      online: updated.isOnline,
+      onBreak: updated.onBreak,
+      mode: !updated.isOnline ? 'offline' : updated.onBreak ? 'break' : 'online',
+    })
+  } catch (error) {
+    next(
+      error instanceof z.ZodError
+        ? new HttpError(400, 'Send online and/or onBreak boolean values')
+        : error,
+    )
+  }
+})
+
+/** Desk support request — creates an admin notice; never invents a ticket system. */
+riderRouter.post('/support', async (req, res, next) => {
+  try {
+    const rider = await resolveRider(req)
+    const body = z
+      .object({
+        subject: z.string().trim().min(3).max(120),
+        message: z.string().trim().min(5).max(1000),
+      })
+      .parse(req.body)
+
+    const storeName = rider.store?.name || 'Pharmacy'
+    await prisma.notice.create({
+      data: {
+        title: `Rider support · ${rider.name}`,
+        body: `[${storeName}] ${body.subject}\n\n${body.message}\n\nPhone: ${rider.phone || 'n/a'}`,
+        at: 'Just now',
+        page: 'riders',
+      },
+    })
+
+    await prisma.riderNotification.create({
+      data: {
+        riderId: rider.id,
+        userId: rider.userId,
+        type: 'support',
+        title: 'Support request sent',
+        body: `Your message “${body.subject}” was sent to the pharmacy desk.`,
+        data: { subject: body.subject, action: 'support_sent' },
+      },
+    })
+
+    res.status(201).json({ ok: true, message: 'Support request sent to the pharmacy desk' })
+  } catch (error) {
+    next(error instanceof z.ZodError ? new HttpError(400, 'Enter a subject and message') : error)
+  }
+})
+
+riderRouter.patch('/me', async (req, res, next) => {
+  try {
+    await resolveRider(req)
+    const body = z
+      .object({
+        name: z.string().trim().min(2).max(80).optional(),
+        email: z.string().trim().email().max(120).optional(),
+        address: z.string().trim().max(240).optional(),
+        vehicle: z.string().trim().min(2).max(40).optional(),
+        vehicleRegistration: z.string().trim().max(40).optional(),
+        emergencyContact: z.string().trim().max(80).optional(),
+        emergencyPhone: z.string().trim().max(40).optional(),
+      })
+      .parse(req.body)
+
+    if (Object.keys(body).length === 0) {
+      throw new HttpError(400, 'Provide at least one field to update')
+    }
+
+    const rider = await loadFullRiderProfile(req.user!.id)
+    if (body.email && rider.user) {
+      const nextEmail = body.email.toLowerCase()
+      if (nextEmail !== rider.user.email) {
+        const taken = await prisma.user.findUnique({ where: { email: nextEmail } })
+        if (taken) throw new HttpError(409, 'That email address is already in use')
+      }
+    }
+
+    await prisma.$transaction(async (tx) => {
+      await tx.rider.update({
+        where: { id: rider.id },
+        data: {
+          ...(body.name !== undefined ? { name: body.name } : {}),
+          ...(body.address !== undefined ? { address: body.address } : {}),
+          ...(body.vehicle !== undefined ? { vehicle: body.vehicle } : {}),
+          ...(body.vehicleRegistration !== undefined
+            ? { vehicleRegistration: body.vehicleRegistration }
+            : {}),
+          ...(body.emergencyContact !== undefined ? { emergencyContact: body.emergencyContact } : {}),
+          ...(body.emergencyPhone !== undefined ? { emergencyPhone: body.emergencyPhone } : {}),
+        },
+      })
+      if (rider.userId && (body.name !== undefined || body.email !== undefined)) {
+        await tx.user.update({
+          where: { id: rider.userId },
+          data: {
+            ...(body.name !== undefined ? { name: body.name } : {}),
+            ...(body.email !== undefined ? { email: body.email.toLowerCase() } : {}),
+          },
+        })
+      }
+    })
+
+    // Vehicle registration changes are visible to admin; do not silently invent re-approval.
+    if (body.vehicleRegistration !== undefined && body.vehicleRegistration !== rider.vehicleRegistration) {
+      await prisma.notice.create({
+        data: {
+          title: 'Rider vehicle registration updated',
+          body: `${rider.name} updated vehicle registration to “${body.vehicleRegistration || '—'}”.`,
+          at: 'Just now',
+          page: 'riders',
+        },
+      }).catch(() => undefined)
+    }
+
+    const refreshed = await loadFullRiderProfile(req.user!.id)
+    res.json({ rider: mapRiderProfile(refreshed) })
+  } catch (error) {
+    next(error instanceof z.ZodError ? new HttpError(400, error.issues[0]?.message || 'Check profile details') : error)
+  }
+})
+
+riderRouter.post('/me/password', async (req, res, next) => {
+  try {
+    await resolveRider(req)
+    const body = z
+      .object({
+        currentPassword: z.string().min(1),
+        newPassword: z.string().min(8).max(120),
+      })
+      .parse(req.body)
+    const user = await prisma.user.findUnique({ where: { id: req.user!.id } })
+    if (!user) throw new HttpError(401, 'Sign in required')
+    if (!(await checkPassword(body.currentPassword, user.passwordHash))) {
+      throw new HttpError(401, 'Current password is incorrect', 'INVALID_CREDENTIALS')
+    }
+    await prisma.user.update({
+      where: { id: user.id },
+      data: {
+        passwordHash: await hashPassword(body.newPassword),
+        passwordResetToken: null,
+        passwordResetExpires: null,
+      },
+    })
+    await writeAudit({
+      actorId: user.id,
+      action: 'rider.password_change',
+      detail: 'Rider changed their password',
+      meta: { source: 'rider_app' },
+    }).catch(() => undefined)
+    res.json({ ok: true, message: 'Password updated' })
+  } catch (error) {
+    next(error instanceof z.ZodError ? new HttpError(400, 'Check password details') : error)
+  }
+})
+
+riderRouter.post('/me/photo', profilePhotoUpload.single('photo'), async (req, res, next) => {
+  try {
+    await resolveRider(req)
+    if (!req.file) throw new HttpError(400, 'Please select a profile photo')
+    try {
+      await prisma.user.update({
+        where: { id: req.user!.id },
+        data: { profilePhoto: `/uploads/profiles/${req.file.filename}` },
+      })
+      const refreshed = await loadFullRiderProfile(req.user!.id)
+      res.json({ rider: mapRiderProfile(refreshed) })
+    } catch (error) {
+      await fs.promises.unlink(req.file.path).catch(() => undefined)
+      throw error
+    }
+  } catch (error) {
+    next(error)
+  }
+})
+
+riderRouter.post(
+  '/me/documents',
+  riderDocUpload.fields([
+    { name: 'idDocument', maxCount: 1 },
+    { name: 'licenseDocument', maxCount: 1 },
+    { name: 'vehicleDocument', maxCount: 1 },
+  ]),
+  async (req, res, next) => {
+    try {
+      const rider = await resolveRider(req)
+      const files = req.files as Record<string, Express.Multer.File[]> | undefined
+      const idDoc = files?.idDocument?.[0]
+      const licenseDoc = files?.licenseDocument?.[0]
+      const vehicleDoc = files?.vehicleDocument?.[0]
+      if (!idDoc && !licenseDoc && !vehicleDoc) {
+        throw new HttpError(400, 'Attach at least one document to upload')
+      }
+
+      const data: {
+        idDocumentUrl?: string
+        licenseDocumentUrl?: string
+        vehicleDocumentUrl?: string
+        approvalStatus?: 'pending'
+        active?: boolean
+        isOnline?: boolean
+        onBreak?: boolean
+      } = {}
+      if (idDoc) data.idDocumentUrl = `/uploads/riders/${idDoc.filename}`
+      if (licenseDoc) data.licenseDocumentUrl = `/uploads/riders/${licenseDoc.filename}`
+      if (vehicleDoc) data.vehicleDocumentUrl = `/uploads/riders/${vehicleDoc.filename}`
+
+      // ID/license replacements require re-approval so stale approved docs cannot stay assignable.
+      if (idDoc || licenseDoc) {
+        data.approvalStatus = 'pending'
+        data.active = false
+        data.isOnline = false
+        data.onBreak = false
+      }
+
+      await prisma.rider.update({ where: { id: rider.id }, data })
+      await prisma.notice.create({
+        data: {
+          title: 'Rider documents updated',
+          body: `${rider.name} uploaded updated rider documents for review.`,
+          at: 'Just now',
+          page: 'riders',
+        },
+      }).catch(() => undefined)
+
+      const refreshed = await loadFullRiderProfile(req.user!.id)
+      res.json({
+        rider: mapRiderProfile(refreshed),
+        message:
+          idDoc || licenseDoc
+            ? 'Documents saved. Your account is pending admin re-approval before new assignments.'
+            : 'Documents saved. Admin can review them in Rider Management.',
+      })
+    } catch (error) {
+      next(error)
+    }
+  },
+)
 
 riderRouter.get('/orders', async (req, res, next) => {
   try {
@@ -164,6 +529,9 @@ riderRouter.post('/orders/:number/messages', async (req, res, next) => {
     const rider = await resolveRider(req)
     const body = z.object({ body: z.string().trim().min(1).max(500) }).parse(req.body)
     const order = await loadRiderOrder(String(req.params.number), rider.id)
+    if (!['placed', 'preparing', 'out_for_delivery'].includes(order.status)) {
+      throw new HttpError(409, 'Chat is closed for completed or cancelled orders')
+    }
     const message = await postOrderMessage({
       orderId: order.id,
       orderNumber: order.number,
@@ -287,7 +655,8 @@ riderRouter.post('/orders/:number/reject', async (req, res, next) => {
         orderId: order.id,
         label: 'Rider declined assignment',
         detail: body.reason,
-        actor: rider.name,
+        // Tag rider id so declined history stays owned after riderId is cleared.
+        actor: `[rider:${rider.id}] ${rider.name}`,
       },
     })
 
@@ -299,6 +668,8 @@ riderRouter.post('/orders/:number/reject', async (req, res, next) => {
         page: 'orders',
       },
     }).catch(() => undefined)
+
+    await revokeActionableRiderOrderNotifications(rider.id, order.number).catch(() => undefined)
 
     const updated = await prisma.order.findUniqueOrThrow({
       where: { id: order.id },
@@ -701,26 +1072,9 @@ riderRouter.post('/cod/submissions', async (req, res, next) => {
 riderRouter.get('/notifications', async (req, res, next) => {
   try {
     const rider = await resolveRider(req)
-    const notifications = await prisma.riderNotification.findMany({
-      where: { riderId: rider.id },
-      orderBy: { createdAt: 'desc' },
-      take: 50,
-    })
-    const unreadCount = await prisma.riderNotification.count({
-      where: { riderId: rider.id, read: false },
-    })
-    res.json({
-      unreadCount,
-      notifications: notifications.map((item) => ({
-        id: item.id,
-        type: item.type,
-        title: item.title,
-        body: item.body,
-        data: item.data,
-        read: item.read,
-        createdAt: item.createdAt.toISOString(),
-      })),
-    })
+    // Ownership-scoped inbox: never return other riders' order rows (incl. recycled RX numbers).
+    const scoped = await listScopedRiderNotifications(rider.id, 50)
+    res.json(scoped)
   } catch (error) {
     next(error)
   }
@@ -766,18 +1120,22 @@ riderRouter.post('/push-token', async (req, res, next) => {
       .parse(req.body)
 
     const platform = body.platform ?? 'android'
-    const saved = await prisma.riderDeviceToken.upsert({
-      where: { token: body.token },
-      create: {
-        riderId: rider.id,
-        token: body.token,
-        platform,
-      },
-      update: {
-        riderId: rider.id,
-        platform,
-      },
-    })
+    const existing = await prisma.riderDeviceToken.findUnique({ where: { token: body.token } })
+    if (existing && existing.riderId !== rider.id) {
+      throw new HttpError(409, 'This device token is already registered to another rider', 'PUSH_TOKEN_OWNED')
+    }
+    const saved = existing
+      ? await prisma.riderDeviceToken.update({
+          where: { token: body.token },
+          data: { platform },
+        })
+      : await prisma.riderDeviceToken.create({
+          data: {
+            riderId: rider.id,
+            token: body.token,
+            platform,
+          },
+        })
 
     res.json({
       ok: true,
