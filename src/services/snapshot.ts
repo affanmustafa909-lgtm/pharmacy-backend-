@@ -373,7 +373,9 @@ export async function buildSnapshot(actor: AuthUser) {
       submittedAt: item.submittedAt.toISOString(),
       updatedAt: item.updatedAt.toISOString(),
       notes: item.notes,
-      imageUrl: item.imageUrl,
+      imageUrl: item.imageUrl
+        ? `/admin/prescriptions/${encodeURIComponent(item.number)}/image`
+        : '',
       imageReadable: item.imageReadable,
       scannedText: item.scannedText,
       detectedDetails:
