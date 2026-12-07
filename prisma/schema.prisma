@@ -308,6 +308,9 @@ model Store {
   address               String
   city                  String            @default("")
   country               String            @default("")
+  /// Admin-configured cities/areas this store delivers to (Pakistan-wide capable).
+  /// Empty = local radius / same-city rules only — never implied nationwide.
+  deliveryCities        Json              @default("[]")
   maxDeliveryDistanceKm Float?
   openUntil             String
   weeklyHours      Json              @default("{}")

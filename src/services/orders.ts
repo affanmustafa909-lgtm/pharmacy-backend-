@@ -1,7 +1,7 @@
 import type { ChargeRule, Prisma } from '@prisma/client'
 import { calculateCharges, DeliveryRuleConfigurationError, type ChargeRuleInput } from '../domain/charges.js'
 import { getStoreOrderEligibility } from '../domain/storeAvailability.js'
-import { ENFORCE_OUT_OF_CITY_BLOCK, validateDeliveryCity } from '../domain/deliveryArea.js'
+import { validateDeliveryCity } from '../domain/deliveryArea.js'
 import { isExpired } from '../lib/expiry.js'
 import { HttpError } from '../lib/http.js'
 import { prisma } from '../lib/prisma.js'
@@ -160,6 +160,7 @@ export async function quoteOrder(input: {
       storeCity: store.city,
       storeAddress: store.address,
       storeCountry: store.country,
+      deliveryCities: store.deliveryCities,
       maxDeliveryDistanceKm: store.maxDeliveryDistanceKm,
       customerCity: address.city,
       customerCountry: address.country,
@@ -167,10 +168,11 @@ export async function quoteOrder(input: {
       distanceKm: deliveryDistanceKm,
     })
 
-    if (ENFORCE_OUT_OF_CITY_BLOCK && !areaCheck.allowed) {
+    // Always honor Admin deliveryCities / radius for customer checkout.
+    if (!areaCheck.allowed) {
       throw new HttpError(
         400,
-        areaCheck.reason || 'Sorry, we cannot take out-of-city delivery orders.',
+        areaCheck.reason || 'Sorry, delivery is not available for this address.',
         'OUT_OF_CITY',
       )
     }

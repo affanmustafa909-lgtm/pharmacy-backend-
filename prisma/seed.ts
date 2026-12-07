@@ -71,60 +71,69 @@ async function main() {
     sun: { open: '10:00', close: '23:00' },
   }
 
-  // Karachi demo pins for PK coverage on first create; re-seed update below does not
-  // overwrite address/city/coords so Admin map edits are preserved.
+  // First-create placeholders only — do not invent verified branch details.
+  // Admin must set real Pakistan address + mapLat/mapLng + deliveryCities.
+  // Re-seed update below does not overwrite address/city/coords.
   const storeDefs = [
     {
       code: 'ALI',
       name: 'Ali Pharmacy',
-      address: 'Shop 12, Tariq Road, PECHS, Karachi',
-      city: 'Karachi',
+      address: 'Location pending — set real Pakistan address in Admin',
+      city: '',
+      country: 'Pakistan',
       openUntil: '11:59 PM',
       pharmacist: 'Ava Patel',
-      phone: '+92 21 111 000 111',
+      phone: '',
       rating: 4.9,
-      mapLat: 24.8732,
-      mapLng: 67.0615,
+      mapLat: null as number | null,
+      mapLng: null as number | null,
       maxDeliveryDistanceKm: 40,
+      deliveryCities: [] as string[],
     },
     {
       code: 'CTY',
       name: 'City Pharmacy',
-      address: 'Near Teen Talwar, Clifton, Karachi',
-      city: 'Karachi',
+      address: 'Location pending — set real Pakistan address in Admin',
+      city: '',
+      country: 'Pakistan',
       openUntil: '11:59 PM',
       pharmacist: 'Leo Martins',
-      phone: '+92 21 111 000 222',
+      phone: '',
       rating: 4.7,
-      mapLat: 24.8138,
-      mapLng: 67.0225,
+      mapLat: null as number | null,
+      mapLng: null as number | null,
       maxDeliveryDistanceKm: 40,
+      deliveryCities: [] as string[],
     },
     {
       code: 'HCP',
       name: 'Health Care Pharmacy',
-      address: 'Bahadurabad Chowrangi, Karachi',
-      city: 'Karachi',
+      address: 'Location pending — set real Pakistan address in Admin',
+      city: '',
+      country: 'Pakistan',
       openUntil: '11:59 PM',
       pharmacist: 'Mina Rahman',
-      phone: '+92 21 111 000 333',
+      phone: '',
       rating: 4.8,
-      mapLat: 24.8821,
-      mapLng: 67.0683,
+      mapLat: null as number | null,
+      mapLng: null as number | null,
       maxDeliveryDistanceKm: 40,
+      deliveryCities: [] as string[],
     },
     {
       code: 'NEW',
       name: 'New Branch Pharmacy',
-      address: 'DHA Phase 6, Karachi',
-      city: 'Karachi',
+      address: 'Location pending — set real Pakistan address in Admin',
+      city: '',
+      country: 'Pakistan',
       openUntil: '11:59 PM',
       pharmacist: 'Nina Manager',
-      phone: '+92 21 111 000 444',
+      phone: '',
       rating: 4.6,
-      mapLat: 24.8025,
-      mapLng: 67.0642,
+      mapLat: null as number | null,
+      mapLng: null as number | null,
       maxDeliveryDistanceKm: 40,
+      deliveryCities: [] as string[],
     },
   ] as const
 
@@ -139,9 +148,10 @@ async function main() {
         acceptingOrders: true,
         isOpen: true,
       },
-      // Do not overwrite address/city/coords on re-seed (preserves Admin edits; avoids NYC defaults).
+      // Do not overwrite address/city/coords on re-seed (preserves Admin edits).
       update: {
         name: def.name,
+        country: 'Pakistan',
         // Intentionally omit address/city/coords so Admin map edits survive re-seed.
         openUntil: def.openUntil,
         pharmacist: def.pharmacist,
@@ -426,15 +436,15 @@ async function main() {
     if (optionCount === 0) {
       await prisma.storeDeliveryOption.createMany({
         data: [
-          { storeId: store.id, type: 'standard', label: 'Standard', available: true, fee: dec(code === 'CTY' ? 4 : 3.5), etaMinutes: 60, deliveryArea: 'Karachi' },
-          { storeId: store.id, type: 'express', label: 'Express', available: true, fee: dec(code === 'CTY' ? 7 : 6.5), etaMinutes: 30, deliveryArea: 'Karachi' },
+          { storeId: store.id, type: 'standard', label: 'Standard', available: true, fee: dec(code === 'CTY' ? 4 : 3.5), etaMinutes: 60, deliveryArea: '' },
+          { storeId: store.id, type: 'express', label: 'Express', available: true, fee: dec(code === 'CTY' ? 7 : 6.5), etaMinutes: 30, deliveryArea: '' },
           { storeId: store.id, type: 'pickup', label: 'Pickup', available: true, fee: dec(0), etaMinutes: 20, deliveryArea: '' },
         ],
       })
     } else {
       await prisma.storeDeliveryOption.updateMany({
         where: { storeId: store.id, type: { in: ['standard', 'express'] } },
-        data: { deliveryArea: 'Karachi', available: true },
+        data: { available: true },
       })
     }
   }

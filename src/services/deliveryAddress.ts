@@ -78,13 +78,20 @@ export function assertDeliveryAddress(input: DeliveryAddressInput) {
   return { ...parsed, line }
 }
 
-/** Match city/area against store deliveryArea text, or allow empty deliveryArea (serves all). */
+/**
+ * Match city/area against store deliveryArea text.
+ * Empty zone does NOT mean nationwide — Admin must list cities/areas explicitly
+ * (or set "all" / "nationwide pakistan" when the business confirms full coverage).
+ */
 export function storeCoversArea(
   deliveryArea: string | null | undefined,
   address: { city?: string; area?: string; line?: string },
 ) {
   const zone = String(deliveryArea ?? '').trim().toLowerCase()
-  if (!zone || zone === 'local delivery area' || zone === 'all') return true
+  if (!zone) return false
+  if (zone === 'all' || zone === 'nationwide' || zone === 'nationwide pakistan' || zone === 'pakistan') {
+    return true
+  }
   const city = String(address.city ?? '').trim().toLowerCase()
   const area = String(address.area ?? '').trim().toLowerCase()
   const hay = `${city} ${area} ${address.line ?? ''}`.toLowerCase()
@@ -93,10 +100,6 @@ export function storeCoversArea(
     .map((part) => part.trim())
     .filter(Boolean)
   if (parts.some((part) => hay.includes(part) || part.includes(city) || (area && part.includes(area)))) {
-    return true
-  }
-  const nycBoroughs = ['manhattan', 'brooklyn', 'queens', 'bronx', 'staten island']
-  if ((city.includes('new york') || city === 'nyc') && parts.some((part) => nycBoroughs.includes(part))) {
     return true
   }
   return false

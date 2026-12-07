@@ -6,6 +6,7 @@ import multer from 'multer'
 import { z } from 'zod'
 import type { ChargeKind, PercentBase, Prisma } from '@prisma/client'
 import { assertChargeRule } from '../domain/charges.js'
+import { isPakistanCoordinate } from '../domain/pakistanLocation.js'
 import { isExpired, isValidExpiry, normalizeExpiry } from '../lib/expiry.js'
 import { HttpError, pageParams } from '../lib/http.js'
 import { resolveUploadPath, sendPrivateFile } from '../lib/privateUpload.js'
@@ -2166,6 +2167,10 @@ adminRouter.post('/pharmacies', async (req, res, next) => {
       weeklyHours: z.record(z.any()).optional(),
       mapLat: z.number().optional(),
       mapLng: z.number().optional(),
+      city: z.string().trim().max(80).optional(),
+      country: z.string().trim().max(80).optional(),
+      deliveryCities: z.array(z.string().trim().min(1).max(80)).max(80).optional(),
+      maxDeliveryDistanceKm: z.number().positive().max(3000).nullable().optional(),
         standardDelivery: z.number().min(0).optional(),
         expressDelivery: z.number().min(0).optional(),
     }).parse(req.body)
@@ -2178,6 +2183,26 @@ adminRouter.post('/pharmacies', async (req, res, next) => {
 
     if (exists) {
       throw new HttpError(400, `Store code ${code} is already in use`)
+    }
+
+    if (body.mapLat != null || body.mapLng != null) {
+      if (
+        body.mapLat == null ||
+        body.mapLng == null ||
+        !isPakistanCoordinate(body.mapLat, body.mapLng)
+      ) {
+        throw new HttpError(
+          400,
+          'Map pin must be inside Pakistan (lat 23.6–37.2, lng 60.85–77.15), or omitted',
+        )
+      }
+    }
+
+    if (body.country != null) {
+      const country = body.country.trim().toLowerCase()
+      if (country && country !== 'pakistan' && country !== 'pk') {
+        throw new HttpError(400, 'Hera stores must use country Pakistan')
+      }
     }
 
     const status = body.status ?? 'draft'
@@ -2209,6 +2234,10 @@ adminRouter.post('/pharmacies', async (req, res, next) => {
           code,
         name: body.name,
         address: body.address,
+        city: body.city ?? '',
+        country: body.country?.trim() || 'Pakistan',
+        deliveryCities: body.deliveryCities ?? [],
+        maxDeliveryDistanceKm: body.maxDeliveryDistanceKm ?? null,
         openUntil: body.openUntil,
         phone: body.phone ?? '',
         pharmacist: body.pharmacist ?? '',
@@ -2258,9 +2287,8 @@ adminRouter.post('/pharmacies', async (req, res, next) => {
           available: true,
           fee: dec(item.fee),
           etaMinutes: item.eta,
-          deliveryArea: item.type === 'pickup'
-            ? ''
-            : 'Local delivery area',
+          // Empty until Admin configures served cities/areas — never imply nationwide.
+          deliveryArea: '',
         })),
       })
 
@@ -2343,7 +2371,7 @@ adminRouter.post('/pharmacies/:id/open', async (req, res, next) => {
     await prisma.store.update({
       where: { id: req.params.id },
       data: isOpen
-        ? { isOpen: true }
+        ? { isOpen: true, acceptingOrders: true }
         : { isOpen: false, acceptingOrders: false },
     })
 
@@ -2365,7 +2393,15 @@ adminRouter.patch('/pharmacies/:id', async (req, res, next) => {
       name: z.string().trim().min(1).max(120).optional(),
       address: z.string().trim().min(5).max(240).optional(),
       openUntil: z.string().trim().min(1).max(40).optional(),
-      phone: z.string().trim().max(40).optional(),
+      phone: z
+        .union([
+          z.literal(''),
+          z.string().trim().regex(
+            /^[+()\d\s-]{7,40}$/,
+            'Enter a valid phone number',
+          ),
+        ])
+        .optional(),
       pharmacist: z.string().trim().max(80).optional(),
       pharmacistUserId: z.string().nullable().optional(),
       managerUserId: z.string().nullable().optional(),
@@ -2379,7 +2415,21 @@ adminRouter.patch('/pharmacies/:id', async (req, res, next) => {
       mapLng: z.number().nullable().optional(),
       city: z.string().trim().max(80).optional(),
       country: z.string().trim().max(80).optional(),
-      maxDeliveryDistanceKm: z.number().positive().max(500).nullable().optional(),
+      maxDeliveryDistanceKm: z.number().positive().max(3000).nullable().optional(),
+      deliveryCities: z.array(z.string().trim().min(1).max(80)).max(80).optional(),
+      deliveryOptions: z
+        .array(
+          z.object({
+            id: z.string().min(1),
+            label: z.string().trim().min(1).max(80).optional(),
+            available: z.boolean().optional(),
+            fee: z.number().min(0).max(100000).optional(),
+            etaMinutes: z.number().int().min(1).max(7 * 24 * 60).optional(),
+            deliveryArea: z.string().trim().max(240).optional(),
+          }),
+        )
+        .max(20)
+        .optional(),
       lowStockThreshold: z.number().int().min(0).optional(),
     }).parse(req.body)
 
@@ -2399,6 +2449,57 @@ adminRouter.patch('/pharmacies/:id', async (req, res, next) => {
             'Only the main owner can publish or archive stores',
           )
         }
+      }
+    }
+
+    const existing = await prisma.store.findUnique({
+      where: { id: req.params.id },
+      select: {
+        id: true,
+        mapLat: true,
+        mapLng: true,
+        city: true,
+        country: true,
+        phone: true,
+        address: true,
+        name: true,
+        deliveryCities: true,
+      },
+    })
+    if (!existing) {
+      throw new HttpError(404, 'Store not found')
+    }
+
+    // Merge with current coords so a one-sided patch cannot wipe the other value.
+    const resolvedLat =
+      body.mapLat !== undefined ? body.mapLat : existing.mapLat
+    const resolvedLng =
+      body.mapLng !== undefined ? body.mapLng : existing.mapLng
+    if (body.mapLat !== undefined || body.mapLng !== undefined) {
+      const hasLat = resolvedLat != null
+      const hasLng = resolvedLng != null
+      if (hasLat !== hasLng) {
+        throw new HttpError(
+          400,
+          'Map latitude and longitude must be provided together, or both cleared',
+        )
+      }
+      if (
+        hasLat &&
+        hasLng &&
+        !isPakistanCoordinate(resolvedLat, resolvedLng)
+      ) {
+        throw new HttpError(
+          400,
+          'Map pin must be inside Pakistan (lat 23.6–37.2, lng 60.85–77.15), or cleared',
+        )
+      }
+    }
+
+    if (body.country != null) {
+      const country = body.country.trim().toLowerCase()
+      if (country && country !== 'pakistan' && country !== 'pk') {
+        throw new HttpError(400, 'Hera stores must use country Pakistan')
       }
     }
 
@@ -2452,6 +2553,7 @@ adminRouter.patch('/pharmacies/:id', async (req, res, next) => {
         ...(body.holidayHours != null
           ? { holidayHours: body.holidayHours }
           : {}),
+        // Only write coords when the client explicitly sent them.
         ...(body.mapLat !== undefined ? { mapLat: body.mapLat } : {}),
         ...(body.mapLng !== undefined ? { mapLng: body.mapLng } : {}),
         ...(body.city !== undefined ? { city: body.city } : {}),
@@ -2459,11 +2561,38 @@ adminRouter.patch('/pharmacies/:id', async (req, res, next) => {
         ...(body.maxDeliveryDistanceKm !== undefined
           ? { maxDeliveryDistanceKm: body.maxDeliveryDistanceKm }
           : {}),
+        ...(body.deliveryCities !== undefined
+          ? { deliveryCities: body.deliveryCities }
+          : {}),
         ...(body.lowStockThreshold != null
           ? { lowStockThreshold: body.lowStockThreshold }
           : {}),
       },
     })
+
+    if (body.deliveryOptions?.length) {
+      for (const option of body.deliveryOptions) {
+        const existing = await prisma.storeDeliveryOption.findFirst({
+          where: { id: option.id, storeId: req.params.id },
+          select: { id: true },
+        })
+        if (!existing) {
+          throw new HttpError(400, `Delivery option ${option.id} was not found for this store`)
+        }
+        await prisma.storeDeliveryOption.update({
+          where: { id: option.id },
+          data: {
+            ...(option.label != null ? { label: option.label } : {}),
+            ...(option.available != null ? { available: option.available } : {}),
+            ...(option.fee != null ? { fee: dec(option.fee) } : {}),
+            ...(option.etaMinutes != null ? { etaMinutes: option.etaMinutes } : {}),
+            ...(option.deliveryArea !== undefined
+              ? { deliveryArea: option.deliveryArea }
+              : {}),
+          },
+        })
+      }
+    }
 
     if (body.pharmacistUserId) {
       const pharmacist = await prisma.user.findUnique({

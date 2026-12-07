@@ -401,6 +401,9 @@ export async function buildSnapshot(actor: AuthUser) {
       address: store.address,
       city: resolveStoreCity(store),
       country: store.country || '',
+      deliveryCities: Array.isArray(store.deliveryCities)
+        ? (store.deliveryCities as unknown[]).map((item) => String(item ?? '').trim()).filter(Boolean)
+        : [],
       maxDeliveryDistanceKm: store.maxDeliveryDistanceKm ?? DEFAULT_MAX_DELIVERY_DISTANCE_KM,
       openUntil: store.openUntil,
       weeklyHours: store.weeklyHours,
