@@ -908,10 +908,10 @@ riderRouter.post('/orders/:number/deliver', async (req, res, next) => {
       await notifyCustomer({
         customerId: order.customerId,
         type: 'order',
-        title: 'Delivered',
+      title: 'Delivered',
         body: `${order.number} was delivered. Thanks for ordering with Hera.`,
         data: { orderNumber: order.number, status: 'delivered' },
-      })
+    })
     }
 
     const updated = await loadRiderOrder(order.number, rider.id)

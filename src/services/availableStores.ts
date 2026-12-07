@@ -13,6 +13,7 @@ type StoreRow = {
   address: string
   city: string
   country: string
+  deliveryCities?: unknown
   maxDeliveryDistanceKm: number | null
   openUntil: string
   rating: number
@@ -40,6 +41,43 @@ export type AvailableStoreContext = {
   city?: string | null
   country?: string | null
   line?: string | null
+}
+
+/**
+ * Pure delivery-range decision used by catalog browse listing.
+ * Out-of-range stores stay visible with available=false so "open" status
+ * (Admin isOpen / orderEligible) is not confused with delivery reachability.
+ */
+export function decideStoreDeliveryAvailability(input: {
+  storeName: string
+  storeCity: string
+  storeAddress: string
+  storeCountry: string
+  deliveryCities?: unknown
+  maxDeliveryDistanceKm: number | null
+  customerCity?: string | null
+  customerCountry?: string | null
+  customerLine?: string | null
+  distanceKm: number | null
+}): { available: boolean; maxDistanceKm: number; reason?: string } {
+  const area = validateDeliveryCity({
+    storeName: input.storeName,
+    storeCity: input.storeCity,
+    storeAddress: input.storeAddress,
+    storeCountry: input.storeCountry,
+    deliveryCities: input.deliveryCities,
+    maxDeliveryDistanceKm: input.maxDeliveryDistanceKm ?? DEFAULT_MAX_DELIVERY_DISTANCE_KM,
+    customerCity: input.customerCity,
+    customerCountry: input.customerCountry,
+    customerLine: input.customerLine,
+    distanceKm: input.distanceKm,
+  })
+
+  return {
+    available: area.allowed,
+    maxDistanceKm: area.maxDistanceKm,
+    reason: area.allowed ? undefined : area.reason || 'Outside delivery area',
+  }
 }
 
 async function resolveCustomerLocation(input: AvailableStoreContext) {
@@ -110,9 +148,9 @@ export async function filterStoresAvailableToCustomer(
     Number.isFinite(location.latitude) &&
     Number.isFinite(location.longitude)
 
-  // Without a delivery place, only return stores that accept pickup / browsing
-  // is limited — still return open stores but mark distance null. Prefer filtering
-  // strictly when we know where the customer is.
+  // Without a delivery place, browse all known stores (open/closed shown via
+  // orderEligible separately). Prefer filtering strictly when we know where
+  // the customer is — but never hide open stores from the browse list.
   if (!hasCoords && !location.city && !location.line) {
     return stores.map((store) => ({ ...store, deliveryDistanceKm: null, available: true }))
   }
@@ -122,11 +160,7 @@ export async function filterStoresAvailableToCustomer(
   for (const store of stores) {
     let distanceKm: number | null = null
 
-    if (
-      hasCoords &&
-      store.mapLat != null &&
-      store.mapLng != null
-    ) {
+    if (hasCoords && store.mapLat != null && store.mapLng != null) {
       try {
         distanceKm = await getDeliveryDistanceKm({
           fromLat: store.mapLat,
@@ -139,35 +173,29 @@ export async function filterStoresAvailableToCustomer(
       }
     }
 
-    const area = validateDeliveryCity({
+    const decision = decideStoreDeliveryAvailability({
       storeName: store.name,
       storeCity: store.city,
       storeAddress: store.address,
       storeCountry: store.country,
-      maxDeliveryDistanceKm: store.maxDeliveryDistanceKm ?? DEFAULT_MAX_DELIVERY_DISTANCE_KM,
+      deliveryCities: store.deliveryCities,
+      maxDeliveryDistanceKm: store.maxDeliveryDistanceKm,
       customerCity: location.city,
       customerCountry: location.country,
       customerLine: location.line,
       distanceKm,
     })
 
-    // When GPS is known, require an in-range distance. When only city is known,
-    // city/country validation is enough.
-    const inRange =
-      distanceKm == null
-        ? area.allowed
-        : area.allowed && distanceKm <= area.maxDistanceKm
-
-    if (!inRange) continue
-
     results.push({
       ...store,
       deliveryDistanceKm: distanceKm,
-      available: true,
+      available: decision.available,
     })
   }
 
   return results.sort((a, b) => {
+    // Deliverable stores first, then nearest, then name.
+    if (a.available !== b.available) return a.available ? -1 : 1
     const da = a.deliveryDistanceKm ?? Number.POSITIVE_INFINITY
     const db = b.deliveryDistanceKm ?? Number.POSITIVE_INFINITY
     if (da !== db) return da - db

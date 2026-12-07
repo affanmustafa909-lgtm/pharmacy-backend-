@@ -1,5 +1,10 @@
+import {
+  customerCityInDeliveryCities,
+  parseDeliveryCities,
+} from './pakistanLocation.js'
+
 export const DEFAULT_MAX_DELIVERY_DISTANCE_KM = 30
-/** Set ENFORCE_OUT_OF_CITY=true (or change default to true) to re-enable out-of-city order blocking. */
+/** Set ENFORCE_OUT_OF_CITY=true to add an extra hard gate (coverage checks always run). */
 export const ENFORCE_OUT_OF_CITY_BLOCK = process.env.ENFORCE_OUT_OF_CITY === 'true'
 
 export function normalizePlaceName(value?: string | null): string {
@@ -20,7 +25,6 @@ export function extractCityFromAddress(address?: string | null): string {
     .map((part) => part.trim())
     .filter(Boolean)
   if (parts.length >= 2) {
-    // e.g. "12 Main St, Springfield, IL" -> "Springfield"
     return parts[1].replace(/\d+/g, '').trim()
   }
   return ''
@@ -38,6 +42,8 @@ export function validateDeliveryCity(input: {
   storeAddress?: string | null
   storeCountry?: string | null
   maxDeliveryDistanceKm?: number | null
+  /** Admin-configured Pakistan cities/areas this store delivers to. */
+  deliveryCities?: unknown
   customerCity?: string | null
   customerCountry?: string | null
   customerLine?: string | null
@@ -49,6 +55,19 @@ export function validateDeliveryCity(input: {
       ? input.maxDeliveryDistanceKm
       : DEFAULT_MAX_DELIVERY_DISTANCE_KM
 
+  const coveredCities = parseDeliveryCities(input.deliveryCities)
+  const coveredByCityList = customerCityInDeliveryCities(
+    coveredCities,
+    input.customerCity,
+    input.customerLine,
+  )
+
+  // Explicit Admin city/area coverage enables multi-city Pakistan delivery
+  // without requiring the customer to be inside the local km radius.
+  if (coveredByCityList) {
+    return { allowed: true, storeCity, maxDistanceKm }
+  }
+
   const normStoreCountry = normalizePlaceName(input.storeCountry)
   const normCustomerCountry = normalizePlaceName(input.customerCountry)
 
@@ -57,13 +76,23 @@ export function validateDeliveryCity(input: {
       allowed: false,
       storeCity,
       maxDistanceKm,
-      reason: `Sorry, we cannot take out-of-city orders. ${input.storeName} only delivers in ${storeCity || input.storeCountry}, not ${input.customerCountry}.`,
+      reason: `Sorry, delivery is not available. ${input.storeName} only delivers in ${storeCity || input.storeCountry}, not ${input.customerCountry}.`,
     }
   }
 
   const normStoreCity = normalizePlaceName(storeCity)
   const rawCustomerCity = String(input.customerCity ?? '').trim()
   const normCustomerCity = normalizePlaceName(rawCustomerCity)
+
+  // When Admin listed specific cities and this city is not among them, block.
+  if (coveredCities.length && rawCustomerCity) {
+    return {
+      allowed: false,
+      storeCity,
+      maxDistanceKm,
+      reason: `Sorry, ${input.storeName} does not deliver to ${rawCustomerCity} yet. Served areas: ${coveredCities.join(', ')}.`,
+    }
+  }
 
   if (normStoreCity && normCustomerCity) {
     const matches =
@@ -78,8 +107,6 @@ export function validateDeliveryCity(input: {
         reason: `Sorry, we cannot take out-of-city orders. ${input.storeName} only delivers within ${storeCity} (selected place is in ${rawCustomerCity}).`,
       }
     }
-  } else if (normStoreCity && input.customerLine) {
-    // If customerCity wasn't explicitly set, check distance strictly below
   }
 
   if (input.distanceKm != null && Number.isFinite(input.distanceKm) && input.distanceKm > maxDistanceKm) {
@@ -88,7 +115,7 @@ export function validateDeliveryCity(input: {
       allowed: false,
       storeCity,
       maxDistanceKm,
-      reason: `Sorry, we cannot take out-of-city orders. This address is ${input.distanceKm.toFixed(1)} km away, outside ${input.storeName}'s ${maxDistanceKm} km delivery area ${where}.`,
+      reason: `Sorry, this address is ${input.distanceKm.toFixed(1)} km away, outside ${input.storeName}'s ${maxDistanceKm} km delivery area ${where}.`,
     }
   }
 

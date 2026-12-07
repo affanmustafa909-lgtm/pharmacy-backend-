@@ -1,6 +1,8 @@
 node_modules
 dist
 .env
+.env.*
+!.env.example
 *.log
 uploads/**/*
 !uploads/.gitkeep
@@ -10,4 +12,11 @@ eng.traineddata
 tmp-*.mjs
 *.out.json
 *.out.txt
+
+# Firebase / cloud credentials — never commit
+*firebase-adminsdk*.json
+*serviceAccount*.json
+*service-account*.json
+firebase-service-account.json
+**/secrets/
 
