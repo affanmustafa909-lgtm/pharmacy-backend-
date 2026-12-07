@@ -478,6 +478,32 @@ adminRouter.post('/products', async (req, res, next) => {
         imageUrl: body.imageUrl ?? '',
       },
     })
+
+    // Mirror import: seed a sellable batch so the mobile catalog stock matches portal stock.
+    if (body.stock > 0) {
+      const batchNumber = body.batch?.trim() || `NEW-${Date.now().toString(36).toUpperCase()}`
+      const expiry = body.expiry ?? '12/27'
+      await prisma.inventoryBatch.create({
+        data: {
+          productId: created.id,
+          storeId: body.storeId,
+          batchNumber,
+          quantity: body.stock,
+          expiry,
+        },
+      })
+      await prisma.stockMovement.create({
+        data: {
+          productId: created.id,
+          storeId: body.storeId,
+          quantity: body.stock,
+          reason: 'restock',
+          note: 'Initial stock on create',
+          userId: req.user!.id,
+        },
+      })
+    }
+
     await writeAudit({
       actorId: req.user!.id,
       storeId: body.storeId,

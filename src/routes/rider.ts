@@ -529,7 +529,8 @@ riderRouter.post('/orders/:number/messages', async (req, res, next) => {
     const rider = await resolveRider(req)
     const body = z.object({ body: z.string().trim().min(1).max(500) }).parse(req.body)
     const order = await loadRiderOrder(String(req.params.number), rider.id)
-    if (!['placed', 'preparing', 'out_for_delivery'].includes(order.status)) {
+    // Keep chat open through pickup / en-route; only close after delivery or cancel.
+    if (['delivered', 'cancelled'].includes(order.status)) {
       throw new HttpError(409, 'Chat is closed for completed or cancelled orders')
     }
     const message = await postOrderMessage({

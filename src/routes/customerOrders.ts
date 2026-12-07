@@ -604,7 +604,8 @@ customerOrderRouter.post('/:number/messages', async (req, res, next) => {
     if (!order.riderId) {
       throw new HttpError(409, 'A rider is not assigned to this order yet')
     }
-    if (!['placed', 'preparing', 'out_for_delivery'].includes(order.status)) {
+    // Keep chat open through pickup / en-route; only close after delivery or cancel.
+    if (['delivered', 'cancelled'].includes(order.status)) {
       throw new HttpError(409, 'Chat is closed for completed or cancelled orders')
     }
     const message = await postOrderMessage({
