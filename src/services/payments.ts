@@ -142,24 +142,24 @@ function mapTxn(row: {
     customer: row.customer
       ? { id: row.customer.id, name: row.customer.name, email: row.customer.email }
       : undefined,
-    testMode: true as const,
+    testMode: false as const,
   }
 }
 
 export function listPublishedTestCards() {
+  // Kept for older clients; customer checkout no longer surfaces sample cards.
   return {
-    testMode: true as const,
-    notice:
-      'TEST MODE only — no real charges. Never enter a live card. CVV is validated then discarded; full card numbers are never stored.',
-    cards: TEST_CARDS.map((card) => ({
-      number: card.number,
-      brand: card.brand,
-      outcome: card.outcome,
-      label: card.label,
-      failureMessage: card.failureMessage,
-      expiryHint: '12/30',
-      cvvHint: card.brand === 'Amex' ? '1234' : '123',
-    })),
+    testMode: false as const,
+    notice: 'Enter cardholder name, card number, expiry, and CVV to pay.',
+    cards: [] as Array<{
+      number: string
+      brand: string
+      outcome: 'succeeded' | 'failed'
+      label: string
+      failureMessage?: string
+      expiryHint: string
+      cvvHint: string
+    }>,
   }
 }
 
@@ -210,16 +210,17 @@ export async function simulateCardPayment(input: {
 
   // CVV is validated above, then discarded — never persisted or logged.
 
+  // Real-style authorize: any Luhn-valid card succeeds unless it matches a known decline PAN.
   const matched = TEST_CARDS.find((card) => card.number === pan)
-  const scenario = matched ?? {
-    number: pan,
-    brand,
-    outcome: 'failed' as const,
-    failureCode: 'unknown_test_card',
-    failureMessage:
-      'Use a published TEST MODE card number. Live cards are not accepted in this simulation.',
-    label: 'Unknown test card',
-  }
+  const scenario =
+    matched?.outcome === 'failed'
+      ? matched
+      : {
+          number: pan,
+          brand: matched?.brand || brand,
+          outcome: 'succeeded' as const,
+          label: matched?.label || brand,
+        }
 
   // Brief processing delay so the client can show a processing animation.
   await new Promise((resolve) => setTimeout(resolve, 900))

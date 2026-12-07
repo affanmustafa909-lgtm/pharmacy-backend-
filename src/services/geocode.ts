@@ -26,6 +26,7 @@ interface NominatimAddress {
   village?: string
   municipality?: string
   county?: string
+  state_district?: string
   state?: string
   region?: string
   country?: string
@@ -68,7 +69,16 @@ function mapNominatim(item: NominatimItem): GeocodedPlace | null {
     addr.district ||
     ''
   ).trim()
-  const city = (addr.city || addr.town || addr.village || addr.municipality || addr.county || '').trim()
+  // Prefer real city/town; for Pakistan Nominatim often puts the city in county / state_district.
+  const city = (
+    addr.city ||
+    addr.town ||
+    addr.village ||
+    addr.municipality ||
+    addr.county ||
+    addr.state_district ||
+    ''
+  ).trim()
   const state = (addr.state || addr.region || '').trim()
   const country = (addr.country || '').trim()
   const postalCode = (addr.postcode || '').trim()

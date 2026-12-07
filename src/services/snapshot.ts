@@ -309,6 +309,22 @@ export async function buildSnapshot(actor: AuthUser) {
         order.codCollectedAmount != null ? money(order.codCollectedAmount) : null,
       codCollectedAt: order.codCollectedAt?.toISOString() ?? null,
       codCollectionNote: order.codCollectionNote || '',
+      deliveryVerification: {
+        otpRequired: process.env.DELIVERY_OTP_REQUIRED !== '0',
+        otpVerified: Boolean(order.deliveryOtpVerifiedAt),
+        otpVerifiedAt: order.deliveryOtpVerifiedAt?.toISOString() ?? null,
+        otpPending:
+          Boolean(order.deliveryOtpHash) &&
+          Boolean(order.deliveryOtpExpiresAt) &&
+          !order.deliveryOtpVerifiedAt &&
+          order.deliveryOtpEmailStatus === 'sent',
+        otpExpiresAt: order.deliveryOtpExpiresAt?.toISOString() ?? null,
+        otpSentAt: order.deliveryOtpSentAt?.toISOString() ?? null,
+        arrivedAt: order.deliveryArrivedAt?.toISOString() ?? null,
+        emailStatus: order.deliveryOtpEmailStatus || null,
+        emailSentAt: order.deliveryOtpEmailSentAt?.toISOString() ?? null,
+        emailError: order.deliveryOtpEmailError || null,
+      },
       createdAt: order.createdAt.toISOString(),
       productSubtotal: money(order.productSubtotal),
       deliveryCharge: money(order.deliveryCharge),

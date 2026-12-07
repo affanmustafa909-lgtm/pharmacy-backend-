@@ -13,7 +13,13 @@ import {
   listRiderCodWallet,
   listRiderSubmissions,
 } from '../services/codCash.js'
-import { assertOtpReadyForDelivery, issueDeliveryOtp, verifyDeliveryOtp } from '../services/deliveryOtp.js'
+import {
+  assertOtpReadyForDelivery,
+  getDeliveryOtpPublicStatus,
+  issueDeliveryOtp,
+  markRiderArrivedAndIssueOtp,
+  verifyDeliveryOtp,
+} from '../services/deliveryOtp.js'
 import {
   assertProofReadyForDelivery,
   resolveProofFile,
@@ -925,7 +931,91 @@ riderRouter.post('/orders/:number/deliver', async (req, res, next) => {
   }
 })
 
+/** Rider arrived at customer door — issues email OTP (idempotent if still valid). */
+riderRouter.post('/orders/:number/arrive', async (req, res, next) => {
+  try {
+    const rider = await resolveRider(req)
+    const order = await loadRiderOrder(String(req.params.number), rider.id)
+    if (order.storeId !== rider.storeId) {
+      throw new HttpError(403, 'This order belongs to a different pharmacy')
+    }
+    if (order.status === 'delivered' || order.status === 'cancelled' || order.status === 'collected') {
+      throw new HttpError(400, 'This order is already closed', 'ORDER_CLOSED')
+    }
+    const result = await markRiderArrivedAndIssueOtp({
+      orderId: order.id,
+      orderNumber: order.number,
+      customerId: order.customerId,
+      status: order.status,
+    })
+    await prisma.orderActivity.create({
+      data: {
+        orderId: order.id,
+        label: result.reused ? 'Rider arrived (OTP already active)' : 'Rider arrived — delivery OTP emailed',
+        detail: result.reused
+          ? 'Existing email OTP reused'
+          : `Email channel · ${result.customerEmailMasked || 'customer'}`,
+        actor: rider.name,
+      },
+    })
+    const refreshed = await loadRiderOrder(order.number, rider.id)
+    res.json({ ...result, order: mapOrderDetail(refreshed) })
+  } catch (error) {
+    next(error)
+  }
+})
+
+riderRouter.get('/orders/:number/otp/status', async (req, res, next) => {
+  try {
+    const rider = await resolveRider(req)
+    const order = await loadRiderOrder(String(req.params.number), rider.id)
+    if (order.storeId !== rider.storeId) {
+      throw new HttpError(403, 'This order belongs to a different pharmacy')
+    }
+    res.json(getDeliveryOtpPublicStatus(order))
+  } catch (error) {
+    next(error)
+  }
+})
+
 riderRouter.post('/orders/:number/otp/request', async (req, res, next) => {
+  try {
+    const rider = await resolveRider(req)
+    const body = z
+      .object({
+        resend: z.boolean().optional(),
+      })
+      .parse(req.body ?? {})
+    const order = await loadRiderOrder(String(req.params.number), rider.id)
+    if (order.storeId !== rider.storeId) {
+      throw new HttpError(403, 'This order belongs to a different pharmacy')
+    }
+    if (order.status === 'delivered' || order.status === 'cancelled' || order.status === 'collected') {
+      throw new HttpError(400, 'This order is already closed', 'ORDER_CLOSED')
+    }
+    const result = await issueDeliveryOtp({
+      orderId: order.id,
+      orderNumber: order.number,
+      customerId: order.customerId,
+      status: order.status,
+      mode: body.resend ? 'resend' : 'request',
+    })
+    await prisma.orderActivity.create({
+      data: {
+        orderId: order.id,
+        label: body.resend ? 'Delivery OTP resent by email' : 'Delivery OTP sent by email',
+        detail: result.customerEmailMasked || 'Customer email channel',
+        actor: rider.name,
+      },
+    })
+    // Never return the OTP code to the rider.
+    res.json(result)
+  } catch (error) {
+    next(error instanceof z.ZodError ? new HttpError(400, 'Invalid OTP request') : error)
+  }
+})
+
+riderRouter.post('/orders/:number/otp/resend', async (req, res, next) => {
   try {
     const rider = await resolveRider(req)
     const order = await loadRiderOrder(String(req.params.number), rider.id)
@@ -937,16 +1027,16 @@ riderRouter.post('/orders/:number/otp/request', async (req, res, next) => {
       orderNumber: order.number,
       customerId: order.customerId,
       status: order.status,
+      mode: 'resend',
     })
     await prisma.orderActivity.create({
       data: {
         orderId: order.id,
-        label: 'Delivery OTP sent',
-        detail: 'Customer notification channel',
+        label: 'Delivery OTP resent by email',
+        detail: result.customerEmailMasked || 'Customer email channel',
         actor: rider.name,
       },
     })
-    // Never return the OTP code to the rider.
     res.json(result)
   } catch (error) {
     next(error)

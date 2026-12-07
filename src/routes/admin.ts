@@ -3418,6 +3418,53 @@ adminRouter.post('/settings', async (req, res, next) => {
   }
 })
 
+adminRouter.get('/smtp/status', async (req, res, next) => {
+  try {
+    if (req.user!.role !== 'ADMIN') throw new HttpError(403, 'Only a pharmacy lead can inspect SMTP')
+    const { readSmtpConfig, isSmtpMockMode, smtpConfigured } = await import('../services/mail.js')
+    const config = readSmtpConfig()
+    res.json({
+      configured: smtpConfigured(),
+      mock: isSmtpMockMode(),
+      host: config?.host ?? process.env.SMTP_HOST ?? null,
+      port: config?.port ?? Number(process.env.SMTP_PORT || 587),
+      user: config?.user ?? null,
+      from: config?.from ?? null,
+      // Never return SMTP_PASS.
+    })
+  } catch (error) {
+    next(error)
+  }
+})
+
+adminRouter.post('/smtp/verify', async (req, res, next) => {
+  try {
+    if (req.user!.role !== 'ADMIN') throw new HttpError(403, 'Only a pharmacy lead can verify SMTP')
+    const { verifySmtpConnection } = await import('../services/mail.js')
+    const result = await verifySmtpConnection()
+    res.json(result)
+  } catch (error) {
+    next(error)
+  }
+})
+
+adminRouter.post('/smtp/test-email', async (req, res, next) => {
+  try {
+    if (req.user!.role !== 'ADMIN') throw new HttpError(403, 'Only a pharmacy lead can send SMTP tests')
+    const body = z.object({ to: z.string().email() }).parse(req.body)
+    const { sendAdminTestEmail } = await import('../services/mail.js')
+    const result = await sendAdminTestEmail(body.to)
+    await writeAudit({
+      actorId: req.user!.id,
+      action: 'smtp.test_email',
+      detail: `SMTP test email queued for ${body.to}`,
+    }).catch(() => undefined)
+    res.json(result)
+  } catch (error) {
+    next(error instanceof z.ZodError ? new HttpError(400, 'Enter a valid test email address') : error)
+  }
+})
+
 adminRouter.post('/payouts', async (req, res, next) => {
   try {
     if (req.user!.role !== 'ADMIN') throw new HttpError(403, 'Only a pharmacy lead can record a payout')

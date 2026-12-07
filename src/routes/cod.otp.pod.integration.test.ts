@@ -6,9 +6,11 @@ import { createApp } from '../app.js'
 import { hashPassword, signToken } from '../lib/auth.js'
 import { prisma } from '../lib/prisma.js'
 import { hashDeliveryOtp } from '../services/deliveryOtp.js'
+import { clearMailMockOutbox, getMailMockOutbox } from '../services/mail.js'
 
 process.env.DELIVERY_OTP_REQUIRED = '1'
 process.env.DELIVERY_PROOF_REQUIRED = '0'
+process.env.SMTP_MOCK = '1'
 
 const app = createApp()
 const suffix = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`
@@ -77,13 +79,20 @@ async function readLatestOtp(orderNumber: string) {
     orderBy: { createdAt: 'desc' },
   })
   assert.ok(note, 'customer OTP notification missing')
-  const match = note.body.match(/\b(\d{6})\b/)
-  assert.ok(match, 'OTP digits missing from customer notification body')
-  // Ensure push-oriented data does not include the code
+  // In-app body must not include the OTP digits (email is the channel).
+  assert.equal(/\b\d{6}\b/.test(note.body), false)
   const data = note.data as Record<string, unknown>
   assert.equal(data?.kind, 'delivery_otp')
   assert.equal(data?.otp, undefined)
   assert.equal(data?.code, undefined)
+
+  const mail = getMailMockOutbox()
+    .slice()
+    .reverse()
+    .find((row) => row.subject.includes(orderNumber) || row.text.includes(orderNumber))
+  assert.ok(mail, 'OTP email missing from mock outbox')
+  const match = mail.text.match(/\b(\d{6})\b/)
+  assert.ok(match, 'OTP digits missing from email body')
   return match[1]
 }
 
@@ -251,6 +260,7 @@ after(async () => {
 test('OTP: unauthorized rider blocked; incorrect/expired/duplicate handled; correct verifies', async () => {
   const riderToken = tokenFor(riderUser, 'RIDER', storeId)
   const otherToken = tokenFor(otherRiderUser, 'RIDER', storeId)
+  clearMailMockOutbox()
 
   const denied = await api('POST', `/rider/orders/${codOrderNumber}/otp/request`, { token: otherToken })
   assert.equal(denied.status, 404)
@@ -259,6 +269,7 @@ test('OTP: unauthorized rider blocked; incorrect/expired/duplicate handled; corr
   assert.equal(sent.status, 200)
   assert.equal(sent.body?.sent, true)
   assert.equal(sent.body?.code, undefined)
+  assert.equal(sent.body?.channel, 'email')
 
   const code = await readLatestOtp(codOrderNumber)
 

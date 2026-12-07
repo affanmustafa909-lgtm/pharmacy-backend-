@@ -616,6 +616,12 @@ model Order {
   deliveryOtpAttempts  Int                 @default(0)
   deliveryOtpVerifiedAt DateTime?
   deliveryOtpSentAt    DateTime?
+  /** Rider marked arrived at customer; used to trigger first OTP email. */
+  deliveryArrivedAt    DateTime?
+  /** Email channel status for the latest OTP: pending | sent | failed */
+  deliveryOtpEmailStatus String             @default("")
+  deliveryOtpEmailError  String             @default("")
+  deliveryOtpEmailSentAt DateTime?
   deliveredAt          DateTime?
   productSubtotal      Decimal             @db.Decimal(12, 2)
   deliveryCharge       Decimal             @db.Decimal(12, 2)

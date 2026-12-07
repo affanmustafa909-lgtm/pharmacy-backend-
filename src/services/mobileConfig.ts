@@ -58,8 +58,8 @@ export const DEFAULT_MOBILE_CONFIG: MobileConfig = {
   ],
   paymentMethods: [
     { id: 'cod', type: 'cod', label: 'Cash on Delivery' },
-    { id: 'debit', type: 'debit_card', label: 'Debit Card', detail: 'TEST MODE' },
-    { id: 'credit', type: 'credit_card', label: 'Credit Card', detail: 'TEST MODE' },
+    { id: 'debit', type: 'debit_card', label: 'Debit Card' },
+    { id: 'credit', type: 'credit_card', label: 'Credit Card' },
   ],
   aiMessages: [
     {
@@ -95,7 +95,7 @@ function normalizePaymentMethods(raw: unknown): MobilePaymentMethod[] {
       method?.type === 'credit_card' ||
       (method?.type === 'card' && /test/i.test(String(method.detail ?? ''))),
   )
-  // Replace legacy Apple Pay / saved Visa configs with the TEST MODE simulation set.
+  // Replace legacy Apple Pay / saved Visa configs with debit + credit + COD.
   if (!list.length || !hasSimCards) {
     return DEFAULT_MOBILE_CONFIG.paymentMethods
   }
@@ -108,11 +108,15 @@ function normalizePaymentMethods(raw: unknown): MobilePaymentMethod[] {
           ...method,
           type: 'debit_card' as const,
           label: method.label?.trim() || 'Debit Card',
-          detail: 'TEST MODE',
+          detail: undefined,
         }
       }
       if (method.type === 'debit_card' || method.type === 'credit_card') {
-        return { ...method, detail: method.detail?.trim() || 'TEST MODE' }
+        const detail = method.detail?.trim()
+        return {
+          ...method,
+          detail: detail && !/test\s*mode/i.test(detail) ? detail : undefined,
+        }
       }
       return method
     })
@@ -124,8 +128,8 @@ function normalizePaymentMethods(raw: unknown): MobilePaymentMethod[] {
   const hasDebit = withCod.some((method) => method.type === 'debit_card' || method.id === 'debit')
   const hasCredit = withCod.some((method) => method.type === 'credit_card' || method.id === 'credit')
   const next = [...withCod]
-  if (!hasDebit) next.push({ id: 'debit', type: 'debit_card', label: 'Debit Card', detail: 'TEST MODE' })
-  if (!hasCredit) next.push({ id: 'credit', type: 'credit_card', label: 'Credit Card', detail: 'TEST MODE' })
+  if (!hasDebit) next.push({ id: 'debit', type: 'debit_card', label: 'Debit Card' })
+  if (!hasCredit) next.push({ id: 'credit', type: 'credit_card', label: 'Credit Card' })
   return next
 }
 

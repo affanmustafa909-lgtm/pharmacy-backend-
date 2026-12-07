@@ -295,7 +295,7 @@ customerOrderRouter.post('/', async (req, res, next) => {
     if (needsCardPayment && !paymentTransactionId) {
       throw new HttpError(
         400,
-        'Complete TEST MODE card payment before placing this order',
+        'Complete card payment before placing this order',
         'PAYMENT_REQUIRED',
       )
     }

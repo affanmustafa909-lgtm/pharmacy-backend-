@@ -17,6 +17,7 @@ import {
   releasePaymentClaim,
 } from './payments.js'
 import { findAssignedRiderForStore } from './riders.js'
+import { getDeliveryOtpPublicStatus } from './deliveryOtp.js'
 
 export type DeliveryType = 'standard' | 'express' | 'pickup'
 
@@ -312,7 +313,7 @@ export async function placeOrder(input: {
   if (isCardLabel && !input.paymentTransactionId) {
     throw new HttpError(
       400,
-      'Complete TEST MODE card payment before placing this order',
+      'Complete card payment before placing this order',
       'PAYMENT_REQUIRED',
     )
   }
@@ -622,6 +623,13 @@ export function mapOrderDetail(order: {
   codCollectionNote?: string | null
   deliveryOtpVerifiedAt?: Date | null
   deliveryOtpExpiresAt?: Date | null
+  deliveryOtpSentAt?: Date | null
+  deliveryOtpAttempts?: number | null
+  deliveryOtpEmailStatus?: string | null
+  deliveryOtpEmailError?: string | null
+  deliveryOtpEmailSentAt?: Date | null
+  deliveryArrivedAt?: Date | null
+  deliveryOtpHash?: string | null
   deliveredAt?: Date | null
   deliveryProofs?: Array<{
     id: string
@@ -696,10 +704,7 @@ export function mapOrderDetail(order: {
     paidAt: order.paymentTransaction?.paidAt?.toISOString() ?? null,
     cod: codPayload(order),
     deliveryVerification: {
-      otpRequired: process.env.DELIVERY_OTP_REQUIRED !== '0',
-      otpVerified: Boolean(order.deliveryOtpVerifiedAt),
-      otpVerifiedAt: order.deliveryOtpVerifiedAt?.toISOString() ?? null,
-      otpPending: Boolean(order.deliveryOtpExpiresAt) && !order.deliveryOtpVerifiedAt,
+      ...getDeliveryOtpPublicStatus(order),
       proofRequired: process.env.DELIVERY_PROOF_REQUIRED === '1',
       proofCount: order.deliveryProofs?.length ?? 0,
       deliveredAt: order.deliveredAt?.toISOString() ?? null,

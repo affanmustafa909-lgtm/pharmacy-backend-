@@ -190,7 +190,7 @@ test('Debit Card without paymentTransactionId is rejected', async () => {
     items: [{ productId, quantity: 1 }],
   })
   assert.equal(res.status, 400)
-  assert.match(String(res.body?.message || ''), /TEST MODE card payment/i)
+  assert.match(String(res.body?.message || ''), /card payment/i)
 })
 
 test('Debit Card simulate + claim places paid order', async () => {
@@ -230,6 +230,31 @@ test('Debit Card simulate + claim places paid order', async () => {
   assert.equal(placed.body?.paymentStatus, 'paid')
   assert.ok(placed.body?.transactionId)
   createdOrderNumbers.push(String(placed.body?.id))
+})
+
+test('Debit Card accepts any valid Luhn card like a real authorize', async () => {
+  const quote = await api('POST', '/orders/quote', {
+    storeId,
+    deliveryType: 'express',
+    addressId,
+    items: [{ productId, quantity: 1 }],
+  })
+  assert.equal(quote.status, 200, quote.body?.message || 'quote failed')
+
+  const sim = await api('POST', '/payments/simulate', {
+    amount: Number(quote.body?.total),
+    method: 'debit_card',
+    cardholderName: 'Ali Customer',
+    cardNumber: '4242424242424242',
+    expiry: '12/30',
+    cvv: '123',
+    idempotencyKey: `it-debit-luhn-${suffix}`,
+  })
+  assert.equal(sim.status, 200)
+  assert.equal(sim.body?.status, 'succeeded')
+  assert.equal(sim.body?.cardLast4, '4242')
+  assert.equal(sim.body?.testMode, false)
+  createdPaymentIds.push(String(sim.body?.id))
 })
 
 test('Credit Card declined simulate does not create order', async () => {
