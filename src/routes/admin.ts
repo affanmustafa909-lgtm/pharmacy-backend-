@@ -13,6 +13,12 @@ import { resolveUploadPath, sendPrivateFile } from '../lib/privateUpload.js'
 import { prisma } from '../lib/prisma.js'
 import { requireAuth, requireRole } from '../middleware/auth.js'
 import { dec, money } from '../services/money.js'
+import {
+  getActiveCurrencyConfig,
+  invalidateCurrencyCache,
+  normalizeCurrencyCode,
+  setActiveCurrencyCode,
+} from '../services/currency.js'
 import { normalizeMobileConfig } from '../services/mobileConfig.js'
 import { listAdminCodSubmissions, reconcileCodSubmission } from '../services/codCash.js'
 import { assertOtpReadyForDelivery } from '../services/deliveryOtp.js'
@@ -3144,7 +3150,7 @@ adminRouter.get('/mobile-config', async (_req, res) => {
   const setting = await prisma.setting.findUnique({ where: { id: 'default' } })
   const promos = await prisma.promoCode.findMany({ orderBy: { code: 'asc' } })
   res.json({
-    config: normalizeMobileConfig(setting?.mobileConfig),
+    config: normalizeMobileConfig(setting?.mobileConfig, setting?.currency),
     promos: promos.map((promo) => ({
       id: promo.id,
       code: promo.code,
@@ -3169,31 +3175,48 @@ adminRouter.put('/mobile-config', async (req, res, next) => {
 
     const existing = await prisma.setting.findUnique({
       where: { id: 'default' },
-      select: { mobileConfig: true },
+      select: { mobileConfig: true, currency: true },
     })
 
-    const currentConfig = normalizeMobileConfig(existing?.mobileConfig)
+    const currentConfig = normalizeMobileConfig(existing?.mobileConfig, existing?.currency)
     const incoming = body.config as Record<string, unknown>
+    // Currency is owned only by PUT /admin/currency — never overwrite it from Mobile App saves.
+    const systemCurrency = normalizeCurrencyCode(existing?.currency)
 
     const incomingTracking =
       incoming.tracking && typeof incoming.tracking === 'object' && !Array.isArray(incoming.tracking)
         ? incoming.tracking as Record<string, unknown>
         : {}
 
-    const mergedConfig = normalizeMobileConfig({
-      ...currentConfig,
-      ...incoming,
-      tracking: {
-        ...currentConfig.tracking,
-        ...incomingTracking,
+    const mergedConfig = normalizeMobileConfig(
+      {
+        ...currentConfig,
+        ...incoming,
+        tracking: {
+          ...currentConfig.tracking,
+          ...incomingTracking,
+        },
       },
-    })
+      systemCurrency,
+    )
+
+    // Keep currency in Setting.currency (single source of truth); strip from stored JSON blob.
+    const mobileConfigJson: Record<string, unknown> = { ...mergedConfig }
+    delete mobileConfigJson.currency
+    delete mobileConfigJson.currencyCode
+    delete mobileConfigJson.currencyConfig
 
     const setting = await prisma.setting.upsert({
       where: { id: 'default' },
-      update: { mobileConfig: mergedConfig as Prisma.InputJsonValue },
-      create: { id: 'default', mobileConfig: mergedConfig as Prisma.InputJsonValue },
-      select: { mobileConfig: true },
+      update: {
+        mobileConfig: mobileConfigJson as Prisma.InputJsonValue,
+      },
+      create: {
+        id: 'default',
+        mobileConfig: mobileConfigJson as Prisma.InputJsonValue,
+        currency: systemCurrency,
+      },
+      select: { mobileConfig: true, currency: true },
     })
 
     await writeAudit({
@@ -3202,7 +3225,7 @@ adminRouter.put('/mobile-config', async (req, res, next) => {
       detail: 'Updated mobile application content',
     })
 
-    res.json({ config: normalizeMobileConfig(setting.mobileConfig) })
+    res.json({ config: normalizeMobileConfig(setting.mobileConfig, setting.currency) })
   } catch (error) {
     next(zodFail(error))
   }
@@ -3402,6 +3425,41 @@ adminRouter.post('/notices/read', async (_req, res) => {
   res.status(204).end()
 })
 
+adminRouter.get('/currency', async (_req, res, next) => {
+  try {
+    const currency = await getActiveCurrencyConfig()
+    res.json({ currency })
+  } catch (error) {
+    next(error)
+  }
+})
+
+adminRouter.put('/currency', async (req, res, next) => {
+  try {
+    if (req.user!.role !== 'ADMIN') {
+      throw new HttpError(403, 'Only an administrator can change the system currency')
+    }
+    const body = z
+      .object({
+        currency: z.string().trim().min(1),
+      })
+      .parse(req.body)
+    const currency = await setActiveCurrencyCode(body.currency)
+    await writeAudit({
+      actorId: req.user!.id,
+      action: 'settings.currency_updated',
+      detail: `System currency set to ${currency.code} (${currency.symbol})`,
+    }).catch(() => undefined)
+    res.json({
+      currency,
+      note:
+        'Currency switching updates display formatting system-wide. Stored order and payment amounts are not converted.',
+    })
+  } catch (error) {
+    next(zodFail(error))
+  }
+})
+
 adminRouter.post('/settings', async (req, res, next) => {
   try {
     const patch = z.object({
@@ -3410,8 +3468,24 @@ adminRouter.post('/settings', async (req, res, next) => {
       lowStockThreshold: z.number().int().min(0).optional(),
       autoApproveRefills: z.boolean().optional(),
       showOutOfStock: z.boolean().optional(),
+      currency: z.string().trim().min(1).optional(),
     }).parse(req.body)
-    await prisma.setting.update({ where: { id: 'default' }, data: patch })
+
+    if (patch.currency !== undefined && req.user!.role !== 'ADMIN') {
+      throw new HttpError(403, 'Only an administrator can change the system currency')
+    }
+
+    const { currency: currencyRaw, ...rest } = patch
+    const data = {
+      ...rest,
+      ...(currencyRaw ? { currency: normalizeCurrencyCode(currencyRaw) } : {}),
+    }
+    await prisma.setting.upsert({
+      where: { id: 'default' },
+      update: data,
+      create: { id: 'default', ...data },
+    })
+    if (currencyRaw) invalidateCurrencyCache()
     res.status(204).end()
   } catch (error) {
     next(zodFail(error))
@@ -3470,8 +3544,18 @@ adminRouter.post('/payouts', async (req, res, next) => {
     if (req.user!.role !== 'ADMIN') throw new HttpError(403, 'Only a pharmacy lead can record a payout')
     const body = z.object({ amount: z.number().positive(), note: z.string().max(160).optional() }).parse(req.body)
     await prisma.payout.create({ data: { amount: dec(body.amount), note: body.note?.trim() || 'Manual payout' } })
+    const currency = await getActiveCurrencyConfig()
+    const amountLabel =
+      currency.code === 'USD'
+        ? `$${body.amount.toFixed(2)}`
+        : `${currency.symbol} ${body.amount.toLocaleString(currency.locale, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
     await prisma.notice.create({
-      data: { title: 'Payout recorded', body: body.note?.trim() || `$${body.amount.toFixed(2)} marked for settlement.`, at: 'Just now', page: 'reports' },
+      data: {
+        title: 'Payout recorded',
+        body: body.note?.trim() || `${amountLabel} marked for settlement.`,
+        at: 'Just now',
+        page: 'reports',
+      },
     })
     res.status(204).end()
   } catch (error) {

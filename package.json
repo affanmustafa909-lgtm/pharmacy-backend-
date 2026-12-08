@@ -10,7 +10,7 @@
     "test": "tsx --test src/domain/charges.test.ts src/services/storeReviews.test.ts src/services/aiAssistant.test.ts src/services/pharmacistChat.test.ts src/services/orderStatus.test.ts src/services/scanOcr.test.ts src/services/scanOcr.recognize.test.ts src/services/medicineAlternatives.test.ts src/services/cod.test.ts",
     "test:reviews": "tsx --test src/services/storeReviews.test.ts src/routes/reviews.integration.test.ts",
     "test:mob06": "tsx --test src/services/aiAssistant.test.ts src/services/pharmacistChat.test.ts src/routes/pharmacistChat.integration.test.ts",
-    "test:rider": "tsx --test src/services/orderStatus.test.ts src/services/cod.test.ts src/routes/rider.delivery.integration.test.ts src/routes/rider.assignment.integration.test.ts src/routes/rider.reject.cod.integration.test.ts",
+    "test:rider": "tsx --test src/services/orderStatus.test.ts src/services/cod.test.ts src/routes/rider.delivery.integration.test.ts src/routes/rider.assignment.integration.test.ts src/routes/rider.reject.cod.integration.test.ts src/routes/cod.otp.pod.integration.test.ts src/routes/delivery.rehearsal.integration.test.ts",
     "db:push": "prisma db push",
     "db:seed": "tsx prisma/seed.ts",
     "db:setup": "prisma db push && tsx prisma/seed.ts"

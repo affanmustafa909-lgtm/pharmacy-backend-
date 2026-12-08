@@ -1,5 +1,6 @@
 import { Prisma } from '@prisma/client'
 import { prisma } from '../lib/prisma.js'
+import { buildCurrencyConfig, normalizeCurrency, normalizeCurrencyCode } from './currency.js'
 import { listScopedRiderNotifications } from './notifications.js'
 import { money } from './money.js'
 import { listRiderCodWallet } from './codCash.js'
@@ -141,11 +142,20 @@ export async function buildRiderDashboard(riderId: string, storeId: string) {
   const sumFee = (rows: { deliveryCharge: Prisma.Decimal | number }[]) =>
     rows.reduce((sum, row) => sum + money(row.deliveryCharge), 0)
 
+  const setting = await prisma.setting.findUnique({
+    where: { id: 'default' },
+    select: { currency: true },
+  })
+  const currencyConfig = buildCurrencyConfig(setting?.currency)
+
   return {
     online: rider.isOnline,
     active: rider.active,
     approvalStatus: rider.approvalStatus,
     unreadNotifications: unread.unreadCount,
+    currency: normalizeCurrency(currencyConfig.code),
+    currencyCode: normalizeCurrencyCode(currencyConfig.code),
+    currencyConfig,
     today: {
       deliveredCount: todayDelivered.length,
       pendingCount: pendingActive.length,
@@ -215,11 +225,19 @@ export async function buildRiderEarnings(
     Math.round(
       orders.reduce((sum, row) => sum + money(row.codCollectedAmount ?? 0), 0) * 100,
     ) / 100
+  const setting = await prisma.setting.findUnique({
+    where: { id: 'default' },
+    select: { currency: true },
+  })
+  const currencyConfig = buildCurrencyConfig(setting?.currency)
 
   return {
     range: window.label,
     from: window.from?.toISOString() ?? null,
     to: window.to?.toISOString() ?? null,
+    currency: normalizeCurrency(currencyConfig.code),
+    currencyCode: normalizeCurrencyCode(currencyConfig.code),
+    currencyConfig,
     payoutRulesConfigured: false,
     bonusesSupported: false,
     deductionsSupported: false,

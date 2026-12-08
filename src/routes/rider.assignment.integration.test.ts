@@ -93,12 +93,37 @@ before(async () => {
   assert.equal(assigned?.id, alexRiderId)
 
   // Offline riders must not receive new auto-assignments.
+  // Temporarily take other available riders offline so fallback cannot pick them.
+  const otherAvailable = await prisma.rider.findMany({
+    where: {
+      storeId: cityStoreId,
+      id: { not: alex.id },
+      active: true,
+      approvalStatus: 'approved',
+      isOnline: true,
+      onBreak: false,
+    },
+    select: { id: true },
+  })
+  const otherAvailableIds = otherAvailable.map((item) => item.id)
+  if (otherAvailableIds.length) {
+    await prisma.rider.updateMany({
+      where: { id: { in: otherAvailableIds } },
+      data: { isOnline: false },
+    })
+  }
   await prisma.rider.update({ where: { id: alex.id }, data: { isOnline: false } })
   assert.equal(await findAssignedRiderForStore(cityStoreId), null)
   await prisma.rider.update({
     where: { id: alex.id },
     data: { isOnline: true, onBreak: false },
   })
+  if (otherAvailableIds.length) {
+    await prisma.rider.updateMany({
+      where: { id: { in: otherAvailableIds } },
+      data: { isOnline: true },
+    })
+  }
 
   customer = await prisma.user.create({
     data: {
@@ -111,13 +136,18 @@ before(async () => {
   })
   createdUserIds.push(customer.id)
 
+  const deliveryLat = city.mapLat ?? 24.8138
+  const deliveryLng = city.mapLng ?? 67.0225
   const address = await prisma.customerAddress.create({
     data: {
       customerId: customer.id,
       label: 'Home',
-      line: '245 Park Ave, New York, NY',
-      latitude: 40.754612,
-      longitude: -73.974672,
+      line: '245 Clifton Block 5, Karachi',
+      street: 'Clifton Block 5',
+      city: city.city || 'Karachi',
+      country: city.country || 'PK',
+      latitude: deliveryLat,
+      longitude: deliveryLng,
       isDefault: true,
     },
   })
@@ -187,7 +217,7 @@ test('POST /orders express assigns City Pharmacy order to Alex', async () => {
       storeId: cityStoreId,
       deliveryType: 'express',
       addressId,
-      addressLine: '245 Park Ave, New York, NY',
+      addressLine: '245 Clifton Block 5, Karachi',
       paymentLabel: 'Demo card (test)',
       items: [{ productId, quantity: 1 }],
     },

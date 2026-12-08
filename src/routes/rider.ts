@@ -33,6 +33,7 @@ import {
   revokeActionableRiderOrderNotifications,
 } from '../services/notifications.js'
 import { listOrderMessages, postOrderMessage } from '../services/orderMessages.js'
+import { formatAppMoney, getActiveCurrencyConfig } from '../services/currency.js'
 import { dec, money } from '../services/money.js'
 import {
   buildRiderDashboard,
@@ -837,9 +838,10 @@ riderRouter.post('/orders/:number/deliver', async (req, res, next) => {
       const expected =
         order.codExpectedAmount != null ? money(order.codExpectedAmount) : money(order.total)
       if (!amountsMatch(expected, body.collectedAmount)) {
+        const currency = await getActiveCurrencyConfig()
         throw new HttpError(
           400,
-          `Collected amount must equal the COD total ($${expected.toFixed(2)})`,
+          `Collected amount must equal the COD total (${formatAppMoney(expected, currency.code)})`,
         )
       }
 
@@ -876,11 +878,12 @@ riderRouter.post('/orders/:number/deliver', async (req, res, next) => {
           actor: rider.name,
         },
       })
+      const currency = await getActiveCurrencyConfig()
       await prisma.orderActivity.create({
         data: {
           orderId: order.id,
           label: 'COD collected',
-          detail: `$${body.collectedAmount.toFixed(2)}${body.note ? ` — ${body.note}` : ''}`,
+          detail: `${formatAppMoney(body.collectedAmount, currency.code)}${body.note ? ` — ${body.note}` : ''}`,
           actor: rider.name,
         },
       })

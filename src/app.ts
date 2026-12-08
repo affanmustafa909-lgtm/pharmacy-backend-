@@ -24,6 +24,7 @@ import { purchasingRouter } from './routes/purchasing.js'
 import { adminPaymentRouter, paymentRouter } from './routes/payments.js'
 import { pharmacistChatRouter } from './routes/pharmacistChat.js'
 import { aiRouter } from './routes/ai.js'
+import { systemRouter } from './routes/system.js'
 export function createApp() {
   const app = express()
   app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }))
@@ -44,6 +45,7 @@ export function createApp() {
   app.get('/health', (_req, res) => {
     res.json({ ok: true })
   })
+  app.use('/system', systemRouter)
   app.use('/auth', authRouter)
   app.use('/catalog', catalogRouter)
   app.use('/orders', customerOrderRouter)

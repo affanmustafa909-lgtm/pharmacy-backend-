@@ -382,17 +382,19 @@ test('Admin assign-rider notifies new rider and restores assignment', async () =
 
 test('COD placeOrder starts unpaid; deliver requires exact collection', async () => {
   const store = await prisma.store.findUniqueOrThrow({ where: { id: storeId } })
+  const deliveryLat = store.mapLat ?? 24.8607
+  const deliveryLng = store.mapLng ?? 67.0011
   const address = await prisma.customerAddress.create({
     data: {
       customerId: customerUser.id,
       label: 'COD Home',
-      line: '400 COD Street, New York, NY',
+      line: `400 COD Street, ${store.city || 'Karachi'}`,
       street: '400 COD Street',
-      city: store.city || 'New York',
-      state: 'NY',
-      country: 'US',
-      latitude: 40.754612,
-      longitude: -73.974672,
+      city: store.city || 'Karachi',
+      state: '',
+      country: store.country || 'PK',
+      latitude: deliveryLat,
+      longitude: deliveryLng,
       isDefault: true,
     },
   })

@@ -200,7 +200,7 @@ model PaymentTransaction {
   customerId     String
   customer       User             @relation(fields: [customerId], references: [id], onDelete: Cascade)
   amount         Decimal          @db.Decimal(12, 2)
-  currency       String           @default("USD")
+  currency       String           @default("PKR")
   method         String
   status         PaymentTxnStatus @default(pending)
   cardLast4      String           @default("")
@@ -954,6 +954,8 @@ model Setting {
   lowStockThreshold  Int     @default(12)
   autoApproveRefills Boolean @default(false)
   showOutOfStock     Boolean @default(true)
+  /// Global display/settlement currency code for portal + apps. Values: "PKR" | "USD"
+  currency           String  @default("PKR")
   carePoints         Int     @default(9570)
   careTier           String  @default("Gold")
   memberSince        String  @default("March 2024")

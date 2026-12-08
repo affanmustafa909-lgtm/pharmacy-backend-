@@ -52,7 +52,7 @@ catalogRouter.get('/mobile-config', async (_req, res, next) => {
     })
 
     res.json({
-      config: normalizeMobileConfig(setting?.mobileConfig),
+      config: normalizeMobileConfig(setting?.mobileConfig, setting?.currency),
       promos: promos.map((promo) => ({
         code: promo.code,
         label: promo.label,

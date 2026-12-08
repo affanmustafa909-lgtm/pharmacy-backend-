@@ -18,6 +18,7 @@ import {
 } from './payments.js'
 import { findAssignedRiderForStore } from './riders.js'
 import { getDeliveryOtpPublicStatus } from './deliveryOtp.js'
+import { formatAppMoney, getActiveCurrencyConfig } from './currency.js'
 
 export type DeliveryType = 'standard' | 'express' | 'pickup'
 
@@ -814,25 +815,28 @@ export function mapOrderDetail(order: {
   }
 }
 
-function storeSectionHtml(detail: ReturnType<typeof mapOrderDetail>) {
+function storeSectionHtml(detail: ReturnType<typeof mapOrderDetail>, currencyCode: string) {
+  const fmt = (value: number) => formatAppMoney(value, currencyCode)
   const rows = detail.items
     .map(
       (item) =>
-        `<tr><td>${item.name}</td><td>${item.quantity}</td><td>$${item.unitPrice.toFixed(2)}</td><td>$${item.lineTotal.toFixed(2)}</td></tr>`,
+        `<tr><td>${item.name}</td><td>${item.quantity}</td><td>${fmt(item.unitPrice)}</td><td>${fmt(item.lineTotal)}</td></tr>`,
     )
     .join('')
   return `<section style="margin:20px 0;padding-bottom:16px;border-bottom:1px solid #e5e5e5">
   <h2 style="margin:0 0 6px;font-size:18px">${detail.storeName}</h2>
   <p class="muted" style="margin:0 0 8px">${detail.id} · ${detail.storeAddress}</p>
   <table><thead><tr><th>Product</th><th>Qty</th><th>Price</th><th>Total</th></tr></thead><tbody>${rows}</tbody></table>
-  <p>Products: $${detail.productSubtotal.toFixed(2)}<br/>Delivery: $${detail.deliveryCharge.toFixed(2)}<br/>Service: $${detail.serviceCharge.toFixed(2)}<br/>BFP: $${detail.bfpCharge.toFixed(2)}<br/>Discount: $${detail.discount.toFixed(2)}<br/><strong>Store total: $${detail.total.toFixed(2)}</strong></p>
+  <p>Products: ${fmt(detail.productSubtotal)}<br/>Delivery: ${fmt(detail.deliveryCharge)}<br/>Service: ${fmt(detail.serviceCharge)}<br/>BFP: ${fmt(detail.bfpCharge)}<br/>Discount: ${fmt(detail.discount)}<br/><strong>Store total: ${fmt(detail.total)}</strong></p>
   </section>`
 }
 
-export function receiptHtml(
+export async function receiptHtml(
   detail: ReturnType<typeof mapOrderDetail>,
   related: Array<ReturnType<typeof mapOrderDetail>> = [],
 ) {
+  const currency = await getActiveCurrencyConfig()
+  const fmt = (value: number) => formatAppMoney(value, currency.code)
   const stores = [detail, ...related.filter((row) => row.id !== detail.id)]
   const combinedTotal = Math.round(stores.reduce((sum, row) => sum + row.total, 0) * 100) / 100
   const splitNote =
@@ -874,8 +878,8 @@ export function receiptHtml(
       <div class="muted" style="margin-top:4px">${detail.addressLine || 'Store pickup'}</div>
     </div>
     ${splitNote}
-    ${stores.map(storeSectionHtml).join('')}
-    <div class="grand"><span class="muted" style="color:rgba(255,255,255,.75)">Final total</span><strong>$${combinedTotal.toFixed(2)}</strong></div>
+    ${stores.map((row) => storeSectionHtml(row, currency.code)).join('')}
+    <div class="grand"><span class="muted" style="color:rgba(255,255,255,.75)">Final total</span><strong>${fmt(combinedTotal)}</strong></div>
     <p class="thanks">Thank you for choosing Hera</p>
   </div></body></html>`
 }

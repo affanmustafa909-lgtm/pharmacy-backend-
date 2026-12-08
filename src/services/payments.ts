@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto'
 import type { PaymentTxnStatus, Prisma } from '@prisma/client'
 import { HttpError } from '../lib/http.js'
 import { prisma } from '../lib/prisma.js'
+import { getActiveCurrencyConfig } from './currency.js'
 import { money } from './money.js'
 
 export type CardMethod = 'debit_card' | 'credit_card'
@@ -225,13 +226,16 @@ export async function simulateCardPayment(input: {
   // Brief processing delay so the client can show a processing animation.
   await new Promise((resolve) => setTimeout(resolve, 900))
 
+  const active = await getActiveCurrencyConfig().catch(() => null)
+  const currency = input.currency?.trim() || active?.code || 'PKR'
+
   const succeeded = scenario.outcome === 'succeeded'
   const created = await prisma.paymentTransaction.create({
     data: {
       transactionId: newTransactionId(),
       customerId: input.customerId,
       amount,
-      currency: input.currency || 'USD',
+      currency,
       method: input.method,
       status: succeeded ? 'succeeded' : 'failed',
       cardLast4: pan.slice(-4),

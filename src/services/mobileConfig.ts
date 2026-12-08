@@ -1,3 +1,11 @@
+import {
+  buildCurrencyConfig,
+  normalizeCurrency,
+  normalizeCurrencyCode,
+  type AppCurrency,
+  type CurrencyConfig,
+} from './currency.js'
+
 export type MobileQuickAction = {
   id: string
   label: string
@@ -29,6 +37,10 @@ export type MobileAiMessage = {
 export type MobileConfig = {
   heroLight: string
   heroBold: string
+  /** Legacy symbol token for older app builds. Prefer currencyConfig.code. */
+  currency: AppCurrency
+  currencyCode: 'PKR' | 'USD'
+  currencyConfig: CurrencyConfig
   quickActions: MobileQuickAction[]
   deliveryOptions: MobileDeliveryOption[]
   paymentMethods: MobilePaymentMethod[]
@@ -45,6 +57,9 @@ export type MobileConfig = {
 export const DEFAULT_MOBILE_CONFIG: MobileConfig = {
   heroLight: 'Find Your',
   heroBold: 'Medicines Fast',
+  currency: 'Rs',
+  currencyCode: 'PKR',
+  currencyConfig: buildCurrencyConfig('PKR'),
   quickActions: [
     { id: 'upload', label: 'Upload', icon: 'camera-outline', href: '/scan' },
     { id: 'order', label: 'Order', icon: 'bag-outline', href: '/(tabs)/cart' },
@@ -133,12 +148,26 @@ function normalizePaymentMethods(raw: unknown): MobilePaymentMethod[] {
   return next
 }
 
-export function normalizeMobileConfig(raw: unknown): MobileConfig {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return DEFAULT_MOBILE_CONFIG
-  const value = raw as Partial<MobileConfig>
+export function normalizeMobileConfig(raw: unknown, currencyOverride?: unknown): MobileConfig {
+  const currencyConfig = buildCurrencyConfig(currencyOverride ?? 'PKR')
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      ...DEFAULT_MOBILE_CONFIG,
+      currency: normalizeCurrency(currencyConfig.code),
+      currencyCode: currencyConfig.code,
+      currencyConfig,
+    }
+  }
+  const value = raw as Partial<MobileConfig> & { currency?: unknown; currencyCode?: unknown }
+  const resolved = buildCurrencyConfig(
+    currencyOverride ?? value.currencyCode ?? value.currency ?? currencyConfig.code,
+  )
   return {
     heroLight: value.heroLight?.trim() || DEFAULT_MOBILE_CONFIG.heroLight,
     heroBold: value.heroBold?.trim() || DEFAULT_MOBILE_CONFIG.heroBold,
+    currency: normalizeCurrency(resolved.code),
+    currencyCode: normalizeCurrencyCode(resolved.code),
+    currencyConfig: resolved,
     quickActions: Array.isArray(value.quickActions) && value.quickActions.length
       ? value.quickActions
       : DEFAULT_MOBILE_CONFIG.quickActions,

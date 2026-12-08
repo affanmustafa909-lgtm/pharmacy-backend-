@@ -164,14 +164,9 @@ export async function reverseGeocode(lat: number, lng: number): Promise<Geocoded
   }
 }
 
-function resolveCountryCodes(country?: string) {
-  const value = String(country ?? '').trim().toLowerCase()
-  if (!value) return 'pk'
-  if (value === 'pk' || value === 'pakistan' || value.includes('pakistan')) return 'pk'
-  if (value === 'us' || value === 'usa' || value === 'united states' || value.includes('united states')) {
-    return 'us'
-  }
-  return undefined
+function resolveCountryCodes(_country?: string) {
+  // Hera Pharmacy operates in Pakistan only — always bias geocoding to PK.
+  return 'pk'
 }
 
 export async function geocodeStructuredAddress(parts: {

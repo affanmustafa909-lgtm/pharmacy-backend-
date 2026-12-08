@@ -11,6 +11,9 @@ import {
   deliveryAddressSchema,
   pickupContactSchema,
 } from '../services/deliveryAddress.js'
+import { codPayload } from '../services/cod.js'
+import { getDeliveryOtpPublicStatus } from '../services/deliveryOtp.js'
+import { formatAppMoney, getActiveCurrencyConfig } from '../services/currency.js'
 import { money } from '../services/money.js'
 import { listOrderMessages, postOrderMessage } from '../services/orderMessages.js'
 import {
@@ -24,6 +27,7 @@ import {
 } from '../services/orders.js'
 import { findNearbyStores } from '../services/nearbyStores.js'
 import { claimPaymentForCheckout, releasePaymentClaim } from '../services/payments.js'
+import { locationFreshness } from '../services/locationFreshness.js'
 
 const itemsSchema = z
   .array(z.object({ productId: z.string().min(1), quantity: z.number().int().positive() }))
@@ -527,7 +531,6 @@ customerOrderRouter.get('/:number/messages', async (req, res, next) => {
 /** Live rider GPS for the customer tracking screen. */
 customerOrderRouter.get('/:number/tracking', async (req, res, next) => {
   try {
-    const { locationFreshness } = await import('../services/locationFreshness.js')
     const order = await prisma.order.findFirst({
       where: { number: req.params.number, customerId: req.user!.id },
       include: {
@@ -538,6 +541,7 @@ customerOrderRouter.get('/:number/tracking', async (req, res, next) => {
           take: 40,
           select: { id: true, label: true, detail: true, createdAt: true },
         },
+        deliveryProofs: { select: { id: true } },
       },
     })
     if (!order) throw new HttpError(404, 'Order not found')
@@ -553,6 +557,8 @@ customerOrderRouter.get('/:number/tracking', async (req, res, next) => {
       orderNumber: order.number,
       status: order.status,
       deliveryType: order.deliveryType,
+      paymentLabel: order.paymentLabel,
+      paymentStatus: order.paymentStatus,
       addressLine: order.addressLine,
       recipientName: order.recipientName || null,
       recipientPhone: order.recipientPhone || null,
@@ -565,6 +571,14 @@ customerOrderRouter.get('/:number/tracking', async (req, res, next) => {
         detail: row.detail || '',
         at: row.createdAt.toISOString(),
       })),
+      // Keep customer tracking in sync with rider Accept → Pickup → OTP → POD → COD.
+      cod: codPayload(order),
+      deliveryVerification: {
+        ...getDeliveryOtpPublicStatus(order),
+        proofRequired: process.env.DELIVERY_PROOF_REQUIRED === '1',
+        proofCount: order.deliveryProofs.length,
+        deliveredAt: order.deliveredAt?.toISOString() ?? null,
+      },
       rider: order.rider
         ? {
             id: order.rider.id,
@@ -645,7 +659,9 @@ customerOrderRouter.get('/:number/receipt', async (req, res, next) => {
       })
       related = siblings.map(mapOrderDetail)
     }
-    const html = receiptHtml(detail, related)
+    const html = await receiptHtml(detail, related)
+    const currency = await getActiveCurrencyConfig()
+    const fmt = (value: number) => formatAppMoney(value, currency.code)
     const format = String(req.query.format ?? 'json')
     if (format === 'html') {
       res.type('html').send(html)
@@ -661,11 +677,11 @@ customerOrderRouter.get('/:number/receipt', async (req, res, next) => {
         `Hera Pharmacy receipt`,
         ...all.flatMap((row) => [
           `${row.id} · ${row.storeName}`,
-          ...row.items.map((item) => `  ${item.name} ×${item.quantity} · $${item.lineTotal.toFixed(2)}`),
-          `  Products $${row.productSubtotal.toFixed(2)} · Delivery $${row.deliveryCharge.toFixed(2)} · Service $${row.serviceCharge.toFixed(2)} · BFP $${row.bfpCharge.toFixed(2)}`,
-          `  Store total $${row.total.toFixed(2)} · Payment ${row.paymentStatus}`,
+          ...row.items.map((item) => `  ${item.name} ×${item.quantity} · ${fmt(item.lineTotal)}`),
+          `  Products ${fmt(row.productSubtotal)} · Delivery ${fmt(row.deliveryCharge)} · Service ${fmt(row.serviceCharge)} · BFP ${fmt(row.bfpCharge)}`,
+          `  Store total ${fmt(row.total)} · Payment ${row.paymentStatus}`,
         ]),
-        `Final total $${all.reduce((sum, row) => sum + row.total, 0).toFixed(2)}`,
+        `Final total ${fmt(all.reduce((sum, row) => sum + row.total, 0))}`,
       ].join('\n'),
     })
   } catch (error) {

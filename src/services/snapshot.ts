@@ -4,28 +4,32 @@ import { prisma } from '../lib/prisma.js'
 import { accessibleStoreIds, loadStoreAccess } from './permissions.js'
 import { staffThreadWhere } from './pharmacistChat.js'
 import { ensureInventoryNotices } from './inventoryAlerts.js'
+import { buildCurrencyConfig, formatAppMoney, normalizeCurrencyCode } from './currency.js'
 import { normalizeMobileConfig } from './mobileConfig.js'
 import { money } from './money.js'
 import { DEFAULT_MAX_DELIVERY_DISTANCE_KM, resolveStoreCity } from '../domain/deliveryArea.js'
 
-const TIERS = {
-  Silver: [
-    'Refill reminder 3 days before a dose runs out',
-    'Standard pharmacist chat during store hours',
-    'Free standard delivery over $35',
-  ],
-  Gold: [
-    '1.5 adherence points per filled prescription',
-    'Priority pharmacist chat under 15 minutes',
-    '2 same-day delivery credits each month',
-    'No service fee on refills up to $150',
-  ],
-  Platinum: [
-    '2 points per filled prescription',
-    'Dedicated pharmacist for chronic patients',
-    'Unlimited same-day delivery in Manhattan',
-    'Household profiles for family reminders',
-  ],
+function careTiers(currencyCode: unknown) {
+  const amount = (value: number) => formatAppMoney(value, currencyCode, 0)
+  return {
+    Silver: [
+      'Refill reminder 3 days before a dose runs out',
+      'Standard pharmacist chat during store hours',
+      `Free standard delivery over ${amount(35)}`,
+    ],
+    Gold: [
+      '1.5 adherence points per filled prescription',
+      'Priority pharmacist chat under 15 minutes',
+      '2 same-day delivery credits each month',
+      `No service fee on refills up to ${amount(150)}`,
+    ],
+    Platinum: [
+      '2 points per filled prescription',
+      'Dedicated pharmacist for chronic patients',
+      'Unlimited same-day delivery in Manhattan',
+      'Household profiles for family reminders',
+    ],
+  }
 }
 
 function monthKey(date: Date) {
@@ -97,6 +101,7 @@ export async function buildSnapshot(actor: AuthUser) {
           charges: true,
           paymentTransaction: true,
           activities: { orderBy: { createdAt: 'asc' } },
+          deliveryProofs: { select: { id: true } },
         },
         orderBy: { createdAt: 'desc' },
         take: 200,
@@ -324,6 +329,8 @@ export async function buildSnapshot(actor: AuthUser) {
         emailStatus: order.deliveryOtpEmailStatus || null,
         emailSentAt: order.deliveryOtpEmailSentAt?.toISOString() ?? null,
         emailError: order.deliveryOtpEmailError || null,
+        proofRequired: process.env.DELIVERY_PROOF_REQUIRED === '1',
+        proofCount: order.deliveryProofs?.length ?? 0,
       },
       createdAt: order.createdAt.toISOString(),
       productSubtotal: money(order.productSubtotal),
@@ -486,7 +493,7 @@ export async function buildSnapshot(actor: AuthUser) {
       pointsToNext: setting?.pointsToNext ?? 0,
       nextTier: setting?.nextTier ?? 'Platinum',
       rewardValue: setting?.rewardValue ?? 0,
-      tiers: TIERS,
+      tiers: careTiers(setting?.currency),
       campaigns,
       history: history.map((event) => ({ id: event.id, title: event.title, date: event.dateLabel, points: event.points })),
     },
@@ -521,8 +528,11 @@ export async function buildSnapshot(actor: AuthUser) {
       lowStockThreshold: setting?.lowStockThreshold ?? 12,
       autoApproveRefills: setting?.autoApproveRefills ?? false,
       showOutOfStock: setting?.showOutOfStock ?? true,
+      currency: normalizeCurrencyCode(setting?.currency),
+      currencyConfig: buildCurrencyConfig(setting?.currency),
     },
-    mobileConfig: normalizeMobileConfig(setting?.mobileConfig),
+    mobileConfig: normalizeMobileConfig(setting?.mobileConfig, setting?.currency),
+    currencyConfig: buildCurrencyConfig(setting?.currency),
     promos: promos.map((promo) => ({
       id: promo.id,
       code: promo.code,

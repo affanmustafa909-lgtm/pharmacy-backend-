@@ -123,11 +123,11 @@ export async function sendRiderPush(input: PushPayload) {
     android: {
       priority: 'high',
       notification: {
-        // Must match Rider App Notifee channel (`hera_rider_orders_v2`).
-        // Use system default sound until a custom raw resource is shipped.
-        channelId: 'hera_rider_orders_v2',
-        sound: 'default',
-        defaultSound: true,
+        // Must match Rider App Notifee channel (`hera_rider_orders_v3`).
+        // Custom sound: android/app/src/main/res/raw/rider_notify.wav
+        channelId: 'hera_rider_orders_v3',
+        sound: 'rider_notify',
+        defaultSound: false,
         notificationCount: 1,
       },
     },
