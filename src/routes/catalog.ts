@@ -133,6 +133,75 @@ catalogRouter.get('/stores', optionalAuth, async (req, res, next) => {
   }
 })
 
+catalogRouter.get('/companies', async (req, res, next) => {
+  try {
+    const storeId = String(req.query.storeId ?? '').trim()
+    const brands = await prisma.product.findMany({
+      where: {
+        held: false,
+        onlineSale: true,
+        published: true,
+        ...(storeId ? { storeId } : {}),
+      },
+      select: { brand: true },
+      distinct: ['brand'],
+      orderBy: { brand: 'asc' },
+    })
+
+    const items = brands
+      .map((row) => row.brand.trim())
+      .filter(Boolean)
+      .map((name) => ({ id: name, name }))
+
+    res.json({ items, companies: items.map((item) => item.name) })
+  } catch (error) {
+    next(error)
+  }
+})
+
+catalogRouter.get('/lookup', async (req, res, next) => {
+  try {
+    const code = String(req.query.code ?? '').trim()
+    const storeId = String(req.query.storeId ?? '').trim()
+    if (!code) throw new HttpError(400, 'Enter a product code')
+
+    const product = await prisma.product.findFirst({
+      where: {
+        held: false,
+        onlineSale: true,
+        published: true,
+        ...(storeId ? { storeId } : {}),
+        OR: [
+          { id: code },
+          { sku: { equals: code, mode: 'insensitive' } },
+          { batch: { equals: code, mode: 'insensitive' } },
+          { name: { equals: code, mode: 'insensitive' } },
+        ],
+      },
+      include: { store: true },
+    })
+
+    if (!product) throw new HttpError(404, 'No product matched that code')
+
+    const availableStock = await sellableStock(product.id)
+    const mappedProduct = mapCatalogProduct({
+      ...product,
+      stock: availableStock,
+    })
+
+    res.json({
+      product: {
+        ...mappedProduct,
+        stock: availableStock,
+        inStock: availableStock > 0,
+        outOfStock: availableStock <= 0,
+      },
+    })
+  } catch (error) {
+    next(error)
+  }
+})
+
 catalogRouter.get('/categories', async (req, res, next) => {
   try {
     const storeId = String(req.query.storeId ?? '').trim()
@@ -361,6 +430,102 @@ catalogRouter.get('/products/:id', async (req, res, next) => {
         inStock: availableStock > 0,
         outOfStock: availableStock <= 0,
       },
+    })
+  } catch (error) {
+    next(error)
+  }
+})
+
+catalogRouter.get('/products/:id/alternatives', async (req, res, next) => {
+  try {
+    const product = await prisma.product.findUnique({
+      where: { id: req.params.id },
+      include: { store: true },
+    })
+    if (!product || product.held || !product.onlineSale || !product.published) {
+      throw new HttpError(404, 'Product not found')
+    }
+
+    const storeId = String(req.query.storeId ?? '').trim() || product.storeId
+    const generic = product.genericName.trim()
+    const strength = product.strength.trim()
+
+    const candidates = await prisma.product.findMany({
+      where: {
+        id: { not: product.id },
+        held: false,
+        onlineSale: true,
+        published: true,
+        ...(storeId ? { storeId } : {}),
+        OR: [
+          ...(generic
+            ? [{ genericName: { equals: generic, mode: 'insensitive' as const } }]
+            : []),
+          { name: { contains: product.name.split(' ')[0] || product.name, mode: 'insensitive' } },
+          ...(generic
+            ? [{ name: { contains: generic, mode: 'insensitive' as const } }]
+            : []),
+        ],
+      },
+      include: { store: true },
+      take: 40,
+      orderBy: { name: 'asc' },
+    })
+
+    const mapped = await Promise.all(
+      candidates.map(async (row) => {
+        const stock = await sellableStock(row.id)
+        const base = mapCatalogProduct({ ...row, stock })
+        const sameGeneric =
+          generic &&
+          row.genericName.trim().toLowerCase() === generic.toLowerCase()
+        const sameStrength =
+          strength &&
+          row.strength.trim().toLowerCase() === strength.toLowerCase()
+        const matchTier = sameGeneric && sameStrength
+          ? 'exact'
+          : sameGeneric
+            ? 'same_form'
+            : 'formula_only'
+        const matchLabel =
+          matchTier === 'exact'
+            ? 'Same formula & strength'
+            : matchTier === 'same_form'
+              ? 'Same formula'
+              : 'Related medicine'
+        return {
+          ...base,
+          stock,
+          inStock: stock > 0,
+          outOfStock: stock <= 0,
+          matchTier,
+          matchLabel,
+        }
+      }),
+    )
+
+    const exactAlternatives = mapped.filter((row) => row.matchTier === 'exact')
+    const relatedAlternatives = mapped.filter((row) => row.matchTier !== 'exact')
+
+    res.json({
+      identified: {
+        product: mapCatalogProduct(product),
+        formulaVerified: Boolean(generic),
+        formula: generic || product.name,
+        strength: product.strength,
+        dosageForm: product.unitLabel,
+      },
+      alternatives: mapped,
+      exactAlternatives,
+      relatedAlternatives,
+      formulaVerified: Boolean(generic),
+      message:
+        exactAlternatives.length || relatedAlternatives.length
+          ? 'Showing same-formula and related medicines from the catalog.'
+          : 'No same-formula alternatives found for this medicine.',
+      safetyNote:
+        'Formula matches are not a clinical interchangeability claim. Ask a pharmacist before substituting.',
+      queryUsed: generic || product.name,
     })
   } catch (error) {
     next(error)

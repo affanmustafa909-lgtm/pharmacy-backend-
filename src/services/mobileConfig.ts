@@ -26,6 +26,13 @@ export type MobileAiMessage = {
   text: string
 }
 
+export type MobileHealthTip = {
+  id: string
+  title: string
+  body: string
+  icon: string
+}
+
 export type MobileConfig = {
   heroLight: string
   heroBold: string
@@ -33,6 +40,7 @@ export type MobileConfig = {
   deliveryOptions: MobileDeliveryOption[]
   paymentMethods: MobilePaymentMethod[]
   aiMessages: MobileAiMessage[]
+  healthTips: MobileHealthTip[]
   tracking: {
     riderName: string
     expressEtaMinutes: number
@@ -50,6 +58,8 @@ export const DEFAULT_MOBILE_CONFIG: MobileConfig = {
     { id: 'order', label: 'Order', icon: 'bag-outline', href: '/(tabs)/cart' },
     { id: 'pharmacy', label: 'Pharmacy', icon: 'location-outline', href: '/pharmacies' },
     { id: 'reminder', label: 'Reminder', icon: 'time-outline', href: '/reminders' },
+    { id: 'rx', label: 'Rx History', icon: 'document-text-outline', href: '/prescriptions' },
+    { id: 'favorites', label: 'Favorites', icon: 'heart-outline', href: '/favorites' },
   ],
   deliveryOptions: [
     { id: 'standard', title: 'Standard', eta: '45-60 min', priceLabel: 'From charges' },
@@ -78,6 +88,26 @@ export const DEFAULT_MOBILE_CONFIG: MobileConfig = {
       text: 'For mild headache and fever, Yakapsule 500mg is commonly recommended: 1 tablet up to 3 times a day for 5 days. Stay hydrated and rest.',
     },
   ],
+  healthTips: [
+    {
+      id: 'hydrate',
+      title: 'Stay hydrated',
+      body: 'Drink water regularly, especially when taking medicines that need food or fluids.',
+      icon: 'water-outline',
+    },
+    {
+      id: 'rx-safety',
+      title: 'Rx safety first',
+      body: 'Never share prescription medicines. Upload your Rx so a pharmacist can verify it.',
+      icon: 'shield-checkmark-outline',
+    },
+    {
+      id: 'reminders',
+      title: 'Never miss a dose',
+      body: 'Set refill and dose reminders so chronic medicines stay on schedule.',
+      icon: 'alarm-outline',
+    },
+  ],
   tracking: {
     riderName: 'Alex',
     expressEtaMinutes: 25,
@@ -103,16 +133,8 @@ function normalizePaymentMethods(raw: unknown): MobilePaymentMethod[] {
   const cleaned = list
     .filter((method) => method && method.type !== 'apple_pay')
     .map((method) => {
-      if (method.type === 'card' && !/test/i.test(String(method.detail ?? ''))) {
-        return {
-          ...method,
-          type: 'debit_card' as const,
-          label: method.label?.trim() || 'Debit Card',
-          detail: 'TEST MODE',
-        }
-      }
-      if (method.type === 'debit_card' || method.type === 'credit_card') {
-        return { ...method, detail: method.detail?.trim() || 'TEST MODE' }
+      if (method.type === 'card') {
+        return { ...method, type: 'debit_card' as const, detail: method.detail || 'TEST MODE' }
       }
       return method
     })
@@ -145,6 +167,9 @@ export function normalizeMobileConfig(raw: unknown): MobileConfig {
     aiMessages: Array.isArray(value.aiMessages) && value.aiMessages.length
       ? value.aiMessages
       : DEFAULT_MOBILE_CONFIG.aiMessages,
+    healthTips: Array.isArray(value.healthTips) && value.healthTips.length
+      ? value.healthTips
+      : DEFAULT_MOBILE_CONFIG.healthTips,
     tracking: {
       riderName: value.tracking?.riderName?.trim() || DEFAULT_MOBILE_CONFIG.tracking.riderName,
       expressEtaMinutes: Number(value.tracking?.expressEtaMinutes) || DEFAULT_MOBILE_CONFIG.tracking.expressEtaMinutes,

@@ -17,6 +17,30 @@ async function resolveRider(req: Request) {
   return requireRiderForUser(req.user!.id)
 }
 
+const locationSchema = z.object({
+  latitude: z.number().finite().min(-90).max(90),
+  longitude: z.number().finite().min(-180).max(180),
+})
+
+riderRouter.post('/location', async (req, res, next) => {
+  try {
+    const rider = await resolveRider(req)
+    const body = locationSchema.parse(req.body)
+    const recordedAt = new Date()
+    await prisma.rider.update({
+      where: { id: rider.id },
+      data: {
+        lastLatitude: body.latitude,
+        lastLongitude: body.longitude,
+        lastLocationAt: recordedAt,
+      },
+    })
+    res.json({ ok: true, recordedAt: recordedAt.toISOString() })
+  } catch (error) {
+    next(error)
+  }
+})
+
 riderRouter.get('/me', async (req, res, next) => {
   try {
     const rider = await resolveRider(req)

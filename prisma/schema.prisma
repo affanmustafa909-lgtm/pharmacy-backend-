@@ -360,6 +360,9 @@ model Rider {
   vehicleDocumentUrl   String               @default("")
   rejectedReason       String               @default("")
   reviewedAt           DateTime?
+  lastLatitude         Float?
+  lastLongitude        Float?
+  lastLocationAt       DateTime?
   createdAt            DateTime             @default(now())
   orders               Order[]
   notifications        RiderNotification[]

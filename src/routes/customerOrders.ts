@@ -23,6 +23,7 @@ import {
   receiptHtml,
   recheckBuyAgain,
 } from '../services/orders.js'
+import { mapOrderTrackingPayload } from '../services/orderTracking.js'
 import { findNearbyStores } from '../services/nearbyStores.js'
 import { claimPaymentForCheckout } from '../services/payments.js'
 
@@ -571,6 +572,23 @@ customerOrderRouter.get('/:number/receipt', async (req, res, next) => {
         `Final total $${all.reduce((sum, row) => sum + row.total, 0).toFixed(2)}`,
       ].join('\n'),
     })
+  } catch (error) {
+    next(error)
+  }
+})
+
+customerOrderRouter.get('/:number/tracking', async (req, res, next) => {
+  try {
+    const order = await prisma.order.findFirst({
+      where: { number: req.params.number, customerId: req.user!.id },
+      include: {
+        store: true,
+        rider: { include: { user: { select: { profilePhoto: true } } } },
+        activities: { orderBy: { createdAt: 'asc' } },
+      },
+    })
+    if (!order) throw new HttpError(404, 'Order not found')
+    res.json(mapOrderTrackingPayload(order))
   } catch (error) {
     next(error)
   }

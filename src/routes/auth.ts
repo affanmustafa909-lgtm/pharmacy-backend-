@@ -523,6 +523,9 @@ authRouter.post('/login', async (req, res, next) => {
 /** Reconnects the mobile demo app to the primary saved customer account even if its email was edited. */
 authRouter.post('/customer-bootstrap', async (_req, res, next) => {
   try {
+    if ((process.env.NODE_ENV ?? 'development') === 'production') {
+      throw new HttpError(403, 'Customer bootstrap is disabled in production')
+    }
     const user = await prisma.user.findFirst({
       where: { role: 'CUSTOMER' },
       orderBy: { createdAt: 'asc' },
