@@ -4,3 +4,6 @@ dist
 *.log
 uploads/**/*
 !uploads/.gitkeep
+
+private-uploads/
+hera-afcb8-firebase-adminsdk-fbsvc-71089370d0.json

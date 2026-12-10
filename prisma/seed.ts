@@ -10,10 +10,13 @@ const prisma = new PrismaClient()
 const DEMO_CODES = ['ALI', 'CTY', 'HCP', 'NEW'] as const
 
 async function wipeAll() {
+  await prisma.orderMessage.deleteMany()
   await prisma.orderActivity.deleteMany()
   await prisma.orderCharge.deleteMany()
   await prisma.orderItem.deleteMany()
   await prisma.order.deleteMany()
+  await prisma.checkoutGroup.deleteMany()
+  await prisma.paymentTransaction.deleteMany()
   await prisma.stockMovement.deleteMany()
   await prisma.inventoryBatch.deleteMany()
   await prisma.storeDeliveryOption.deleteMany()
@@ -25,6 +28,7 @@ async function wipeAll() {
   await prisma.message.deleteMany()
   await prisma.messageThread.deleteMany()
   await prisma.customerNotification.deleteMany()
+  await prisma.riderNotification.deleteMany()
   await prisma.stockAlert.deleteMany()
   await prisma.prescription.deleteMany()
   await prisma.product.deleteMany()
@@ -56,60 +60,71 @@ async function main() {
     console.log('Set FORCE_SEED=1 to fully reset the database.')
   }
 
+  // Hours use Asia/Karachi. Keep late close so evening app orders still work.
   const defaultHours = {
-    mon: { open: '09:00', close: '22:00' },
-    tue: { open: '09:00', close: '22:00' },
-    wed: { open: '09:00', close: '22:00' },
-    thu: { open: '09:00', close: '22:00' },
-    fri: { open: '09:00', close: '22:00' },
-    sat: { open: '10:00', close: '20:00' },
-    sun: { open: '10:00', close: '18:00' },
+    mon: { open: '09:00', close: '23:59' },
+    tue: { open: '09:00', close: '23:59' },
+    wed: { open: '09:00', close: '23:59' },
+    thu: { open: '09:00', close: '23:59' },
+    fri: { open: '09:00', close: '23:59' },
+    sat: { open: '10:00', close: '23:59' },
+    sun: { open: '10:00', close: '23:00' },
   }
 
+  // Karachi demo pins for PK coverage on first create; re-seed update below does not
+  // overwrite address/city/coords so Admin map edits are preserved.
   const storeDefs = [
     {
       code: 'ALI',
       name: 'Ali Pharmacy',
-      address: '245 Park Ave, New York, NY',
-      openUntil: '10:00 PM',
+      address: 'Shop 12, Tariq Road, PECHS, Karachi',
+      city: 'Karachi',
+      openUntil: '11:59 PM',
       pharmacist: 'Ava Patel',
-      phone: '+1 (212) 555-0100',
+      phone: '+92 21 111 000 111',
       rating: 4.9,
-      mapLat: 40.7549,
-      mapLng: -73.974,
+      mapLat: 24.8732,
+      mapLng: 67.0615,
+      maxDeliveryDistanceKm: 40,
     },
     {
       code: 'CTY',
       name: 'City Pharmacy',
-      address: '180 8th Ave, New York, NY',
-      openUntil: '9:00 PM',
+      address: 'Near Teen Talwar, Clifton, Karachi',
+      city: 'Karachi',
+      openUntil: '11:59 PM',
       pharmacist: 'Leo Martins',
-      phone: '+1 (212) 555-0108',
+      phone: '+92 21 111 000 222',
       rating: 4.7,
-      mapLat: 40.742,
-      mapLng: -74.001,
+      mapLat: 24.8138,
+      mapLng: 67.0225,
+      maxDeliveryDistanceKm: 40,
     },
     {
       code: 'HCP',
       name: 'Health Care Pharmacy',
-      address: '920 Lexington Ave, New York, NY',
-      openUntil: '8:00 PM',
+      address: 'Bahadurabad Chowrangi, Karachi',
+      city: 'Karachi',
+      openUntil: '11:59 PM',
       pharmacist: 'Mina Rahman',
-      phone: '+1 (212) 555-0119',
+      phone: '+92 21 111 000 333',
       rating: 4.8,
-      mapLat: 40.7701,
-      mapLng: -73.9642,
+      mapLat: 24.8821,
+      mapLng: 67.0683,
+      maxDeliveryDistanceKm: 40,
     },
     {
       code: 'NEW',
       name: 'New Branch Pharmacy',
-      address: '100 Broadway, New York, NY',
-      openUntil: '9:00 PM',
+      address: 'DHA Phase 6, Karachi',
+      city: 'Karachi',
+      openUntil: '11:59 PM',
       pharmacist: 'Nina Manager',
-      phone: '+1 (212) 555-0199',
+      phone: '+92 21 111 000 444',
       rating: 4.6,
-      mapLat: 40.7074,
-      mapLng: -74.0113,
+      mapLat: 24.8025,
+      mapLng: 67.0642,
+      maxDeliveryDistanceKm: 40,
     },
   ] as const
 
@@ -124,19 +139,18 @@ async function main() {
         acceptingOrders: true,
         isOpen: true,
       },
+      // Do not overwrite address/city/coords on re-seed (preserves Admin edits; avoids NYC defaults).
       update: {
         name: def.name,
-        address: def.address,
+        // Intentionally omit address/city/coords so Admin map edits survive re-seed.
         openUntil: def.openUntil,
         pharmacist: def.pharmacist,
-        phone: def.phone,
         rating: def.rating,
         weeklyHours: defaultHours,
         status: 'active',
         acceptingOrders: true,
         isOpen: true,
-        mapLat: def.mapLat,
-        mapLng: def.mapLng,
+        maxDeliveryDistanceKm: def.maxDeliveryDistanceKm,
       },
     })
     stores[def.code] = store
@@ -152,8 +166,8 @@ async function main() {
       canChangePrice: true,
       canRefund: true,
       passwordHash: await hashPassword(adminPassword),
-      phone: '+1 (212) 555-0100',
-      city: 'New York, NY',
+      phone: '',
+      city: '',
     },
     update: {
       role: 'ADMIN',
@@ -172,7 +186,7 @@ async function main() {
       deskRole: 'PHARMACIST',
       storeId: stores.CTY.id,
       passwordHash: await hashPassword(staffPassword),
-      city: 'New York, NY',
+      city: '',
     },
     update: {
       role: 'STAFF',
@@ -192,8 +206,8 @@ async function main() {
       canChangePrice: true,
       canRefund: false,
       passwordHash: await hashPassword(managerPassword),
-      phone: '+1 (212) 555-0198',
-      city: 'New York, NY',
+      phone: '',
+      city: '',
     },
     update: {
       role: 'STAFF',
@@ -204,19 +218,18 @@ async function main() {
       passwordHash: await hashPassword(managerPassword),
     },
   })
-  const michael = await prisma.user.upsert({
+  await prisma.user.upsert({
     where: { email: 'michael.johnson@email.com' },
     create: {
       email: 'michael.johnson@email.com',
       name: 'Michael Johnson',
       role: 'CUSTOMER',
       passwordHash: await hashPassword(customerPassword),
-      phone: '+1 (212) 555-0148',
-      city: 'New York, NY',
+      phone: '',
+      city: '',
     },
     update: {
       passwordHash: await hashPassword(customerPassword),
-      phone: '+1 (212) 555-0148',
     },
   })
 
@@ -272,6 +285,72 @@ async function main() {
     where: { id: stores.NEW.id },
     data: { managerUserId: nina.id, pharmacistUserId: nina.id, pharmacist: nina.name },
   })
+
+  const riderPassword = process.env.SEED_RIDER_PASSWORD ?? 'Rider!234'
+  const riderDefs = [
+    { email: 'alex.rider@hera.care', name: 'Alex Rider', storeId: stores.CTY.id, phone: '+1 (212) 555-0142', primary: true },
+    { email: 'sam.rider@hera.care', name: 'Sam Courier', storeId: stores.NEW.id, phone: '+1 (212) 555-0177', primary: true },
+    { email: 'jamie.rider@hera.care', name: 'Jamie Bike', storeId: stores.ALI.id, phone: '+1 (212) 555-0119', primary: true },
+    { email: 'rio.rider@hera.care', name: 'Rio Dash', storeId: stores.HCP.id, phone: '+1 (212) 555-0160', primary: true },
+  ]
+  for (const def of riderDefs) {
+    if (!def.storeId) continue
+    const riderUser = await prisma.user.upsert({
+      where: { email: def.email },
+      create: {
+        email: def.email,
+        name: def.name,
+        phone: def.phone,
+        role: 'RIDER',
+        storeId: def.storeId,
+        passwordHash: await hashPassword(riderPassword),
+      },
+      update: {
+        name: def.name,
+        phone: def.phone,
+        role: 'RIDER',
+        storeId: def.storeId,
+        passwordHash: await hashPassword(riderPassword),
+      },
+    })
+    const existingRider = await prisma.rider.findFirst({ where: { userId: riderUser.id } })
+    if (existingRider) {
+      await prisma.rider.update({
+        where: { id: existingRider.id },
+        data: {
+          storeId: def.storeId,
+          name: def.name,
+          phone: def.phone,
+          active: true,
+          isPrimary: def.primary,
+          vehicle: 'Bike',
+          approvalStatus: 'approved',
+          reviewedAt: new Date(),
+        },
+      })
+    } else {
+      if (def.primary) {
+        await prisma.rider.updateMany({
+          where: { storeId: def.storeId, isPrimary: true },
+          data: { isPrimary: false },
+        })
+      }
+      await prisma.rider.create({
+        data: {
+          storeId: def.storeId,
+          userId: riderUser.id,
+          name: def.name,
+          phone: def.phone,
+          vehicle: 'Bike',
+          active: true,
+          isPrimary: def.primary,
+          notes: 'Seeded pharmacy rider',
+          approvalStatus: 'approved',
+          reviewedAt: new Date(),
+        },
+      })
+    }
+  }
 
   const products = [
     { storeCode: 'ALI', sku: 'HER-CAL-090', name: 'Calcium Care', genericName: 'Calcium carbonate', strength: '600mg', category: 'Supplements', price: 29, unitLabel: '90 tablets', stock: 128, imageUrl: '/uploads/products/HER-CAL-090.jpg', description: 'Calcium with vitamin D3 for bone strength and everyday muscle support.' },
@@ -347,10 +426,15 @@ async function main() {
     if (optionCount === 0) {
       await prisma.storeDeliveryOption.createMany({
         data: [
-          { storeId: store.id, type: 'standard', label: 'Standard', available: true, fee: dec(code === 'CTY' ? 4 : 3.5), etaMinutes: 60, deliveryArea: 'Manhattan' },
-          { storeId: store.id, type: 'express', label: 'Express', available: true, fee: dec(code === 'CTY' ? 7 : 6.5), etaMinutes: 30, deliveryArea: 'Manhattan' },
+          { storeId: store.id, type: 'standard', label: 'Standard', available: true, fee: dec(code === 'CTY' ? 4 : 3.5), etaMinutes: 60, deliveryArea: 'Karachi' },
+          { storeId: store.id, type: 'express', label: 'Express', available: true, fee: dec(code === 'CTY' ? 7 : 6.5), etaMinutes: 30, deliveryArea: 'Karachi' },
           { storeId: store.id, type: 'pickup', label: 'Pickup', available: true, fee: dec(0), etaMinutes: 20, deliveryArea: '' },
         ],
+      })
+    } else {
+      await prisma.storeDeliveryOption.updateMany({
+        where: { storeId: store.id, type: { in: ['standard', 'express'] } },
+        data: { deliveryArea: 'Karachi', available: true },
       })
     }
   }
@@ -366,19 +450,12 @@ async function main() {
     update: { active: true },
   })
 
-  const addressCount = await prisma.customerAddress.count({ where: { customerId: michael.id } })
-  if (addressCount === 0) {
-    await prisma.customerAddress.createMany({
-      data: [
-        { customerId: michael.id, label: 'Home', line: '245 Park Ave, New York, NY', isDefault: true },
-        { customerId: michael.id, label: 'Work', line: '350 5th Ave, New York, NY', isDefault: false },
-      ],
-    })
-  }
+  // Do not seed demo customer delivery addresses (avoids hardcoded city fallbacks).
 
   const customCount = await prisma.store.count({ where: { code: { notIn: [...DEMO_CODES] } } })
   console.log(`Seeded owner ava@hera.care / ${adminPassword}`)
   console.log(`Seeded NEW manager nina@hera.care / ${managerPassword} (NEW store only)`)
+  console.log(`Seeded riders alex/sam/jamie/rio @hera.care / ${riderPassword}`)
   console.log(`Preserved ${customCount} user-created store(s) outside demo codes ${DEMO_CODES.join(', ')}`)
 }
 
