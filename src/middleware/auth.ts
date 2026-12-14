@@ -2,6 +2,7 @@ import type { NextFunction, Request, Response } from 'express'
 import type { Role } from '@prisma/client'
 import { verifyToken, type AuthUser } from '../lib/auth.js'
 import { HttpError } from '../lib/http.js'
+import { prisma } from '../lib/prisma.js'
 
 declare global {
   namespace Express {
@@ -11,16 +12,28 @@ declare global {
   }
 }
 
+async function rejectIfBlocked(user: AuthUser) {
+  const row = await prisma.user.findUnique({
+    where: { id: user.id },
+    select: { blocked: true },
+  })
+  if (!row || row.blocked) {
+    throw new HttpError(403, 'This account is blocked. Contact the pharmacy for help.', 'ACCOUNT_BLOCKED')
+  }
+}
+
 export function requireAuth(req: Request, _res: Response, next: NextFunction) {
   const header = req.header('authorization') ?? ''
   const token = header.startsWith('Bearer ') ? header.slice(7) : ''
   if (!token) return next(new HttpError(401, 'Sign in required'))
   try {
     req.user = verifyToken(token)
-    return next()
   } catch {
     return next(new HttpError(401, 'Sign in required'))
   }
+  void rejectIfBlocked(req.user)
+    .then(() => next())
+    .catch((error) => next(error))
 }
 
 /** Attach user when a valid Bearer token is present; otherwise continue as guest. */
@@ -33,7 +46,13 @@ export function optionalAuth(req: Request, _res: Response, next: NextFunction) {
   } catch {
     // Ignore invalid tokens on public catalog routes.
   }
-  return next()
+  if (!req.user) return next()
+  void rejectIfBlocked(req.user)
+    .then(() => next())
+    .catch(() => {
+      req.user = undefined
+      next()
+    })
 }
 
 export function requireRole(...roles: Role[]) {

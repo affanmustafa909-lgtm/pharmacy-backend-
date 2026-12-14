@@ -25,10 +25,22 @@ import { adminPaymentRouter, paymentRouter } from './routes/payments.js'
 import { pharmacistChatRouter } from './routes/pharmacistChat.js'
 import { aiRouter } from './routes/ai.js'
 import { systemRouter } from './routes/system.js'
+import { env } from './env.js'
 export function createApp() {
   const app = express()
   app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }))
-  app.use(cors({ origin: true }))
+  app.use(
+    cors({
+      origin(origin, callback) {
+        if (!origin) return callback(null, true)
+        if (env.corsOrigins.length === 0) return callback(null, !env.isProd)
+        if (env.corsOrigins.includes('*') || env.corsOrigins.includes(origin)) {
+          return callback(null, true)
+        }
+        return callback(null, false)
+      },
+    }),
+  )
   app.use(express.json({ limit: '1mb' }))
   // Prescription photos and rider ID/license docs are private — authenticated download routes only.
   app.use('/uploads/prescriptions', (_req, res) => {
