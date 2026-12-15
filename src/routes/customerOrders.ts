@@ -397,7 +397,17 @@ customerOrderRouter.post('/', async (req, res, next) => {
 customerOrderRouter.get('/mine', async (req, res) => {
   const orders = await prisma.order.findMany({
     where: { customerId: req.user!.id },
-    include: { items: true, charges: true, store: true, paymentTransaction: true },
+    include: {
+      items: {
+        include: {
+          product: { select: { imageUrl: true } },
+          productReview: true,
+        },
+      },
+      charges: true,
+      store: true,
+      paymentTransaction: true,
+    },
     orderBy: { createdAt: 'desc' },
     take: 40,
   })
@@ -415,12 +425,27 @@ customerOrderRouter.get('/mine', async (req, res) => {
       createdAt: order.createdAt.toISOString(),
       itemCount: order.items.reduce((sum, item) => sum + item.quantity, 0),
       items: order.items.map((item) => ({
+        id: item.id,
         productId: item.productId,
         name: item.name,
         sku: item.sku,
+        imageUrl: item.product?.imageUrl ?? item.productReview?.productImageUrl ?? '',
         unitPrice: money(item.unitPrice),
         quantity: item.quantity,
         lineTotal: money(item.lineTotal),
+        productReview: item.productReview
+          ? {
+              id: item.productReview.id,
+              rating: item.productReview.rating,
+              comment: item.productReview.comment,
+              photos: Array.isArray(item.productReview.photos) ? item.productReview.photos : [],
+              status: item.productReview.status,
+              moderationNotes: item.productReview.moderationNotes,
+              canEdit: item.productReview.status !== 'approved',
+              createdAt: item.productReview.createdAt.toISOString(),
+              updatedAt: item.productReview.updatedAt.toISOString(),
+            }
+          : null,
       })),
     })),
   })
@@ -694,7 +719,12 @@ customerOrderRouter.get('/:number', async (req, res, next) => {
     const order = await prisma.order.findFirst({
       where: { number: req.params.number, customerId: req.user!.id },
       include: {
-        items: true,
+        items: {
+          include: {
+            product: { select: { imageUrl: true } },
+            productReview: true,
+          },
+        },
         charges: true,
         store: true,
         rider: true,

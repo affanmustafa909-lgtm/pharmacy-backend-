@@ -13,6 +13,7 @@ import { resolveUploadPath, sendPrivateFile } from '../lib/privateUpload.js'
 import { prisma } from '../lib/prisma.js'
 import { requireAuth, requireRole } from '../middleware/auth.js'
 import { dec, money } from '../services/money.js'
+import { dec2, postCodReconcileJournal } from '../services/accounting.js'
 import {
   getActiveCurrencyConfig,
   invalidateCurrencyCache,
@@ -90,6 +91,7 @@ const productInput = z.object({
   published: z.boolean().optional(),
   lowStockAlerts: z.boolean().optional(),
   imageUrl: z.string().max(500).optional(),
+  medicineId: z.string().trim().min(1).optional(),
 })
 
 const chargeInput = z.object({
@@ -459,6 +461,11 @@ adminRouter.post('/products', async (req, res, next) => {
     const barcode = await normalizeBarcode(body.barcode)
     await assertBarcodeAvailable({ storeId: body.storeId, barcode })
 
+    if (body.medicineId) {
+      const medicine = await prisma.medicine.findUnique({ where: { id: body.medicineId } })
+      if (!medicine) throw new HttpError(400, 'Medicine identity not found')
+    }
+
     const created = await prisma.product.create({
       data: {
         storeId: body.storeId,
@@ -471,6 +478,7 @@ adminRouter.post('/products', async (req, res, next) => {
         category: categoryName,
         categoryId,
         companyId,
+        medicineId: body.medicineId || null,
         price: dec(body.price),
         unitLabel: body.unitLabel || '1 unit',
         stock: body.stock,
@@ -2147,6 +2155,17 @@ adminRouter.post('/cod/submissions/:id/reconcile', async (req, res, next) => {
       allowedStoreIds: allowed,
     })
 
+    if (body.action === 'reconcile' && result.amountVerified > 0) {
+      await prisma.$transaction((tx) =>
+        postCodReconcileJournal(tx, {
+          storeId: submission.storeId,
+          submissionId: result.id,
+          amount: dec2(result.amountVerified),
+          userId: req.user!.id,
+        }),
+      )
+    }
+
     await writeAudit({
       actorId: req.user!.id,
       storeId: submission.storeId,
@@ -2988,26 +3007,47 @@ adminRouter.get('/audit-log', async (req, res, next) => {
     if (req.user!.role !== 'ADMIN') throw new HttpError(403, 'Audit log is owner-only')
     const storeId = String(req.query.storeId ?? '')
     if (storeId) await assertStoreAccess(req.user!, storeId)
-    // Optional filters: ?action=product (matches product.price, product.update ...), ?from=, ?to=, ?limit=
+    // Optional filters: ?action=product (matches product.price, product.update ...), ?q=, ?page=, ?from=, ?to=, ?limit=
     const action = String(req.query.action ?? '').trim()
+    const q = String(req.query.q ?? '').trim()
     const from = req.query.from ? new Date(String(req.query.from)) : undefined
     const to = req.query.to ? new Date(String(req.query.to)) : undefined
     if ((from && Number.isNaN(from.getTime())) || (to && Number.isNaN(to.getTime()))) {
       throw new HttpError(400, 'Date is not valid')
     }
-    const limit = Math.min(Math.max(Number(req.query.limit) || 200, 1), 500)
+    const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 200)
+    const page = Math.max(1, Math.floor(Number(req.query.page) || 1))
     const allowed = await accessibleStoreIds(req.user!)
-    const items = await prisma.auditLog.findMany({
-      where: {
-        ...(storeId ? { storeId } : allowed ? { storeId: { in: allowed } } : {}),
-        ...(action ? { action: { startsWith: action } } : {}),
-        ...(from || to ? { createdAt: { gte: from, lte: to } } : {}),
-      },
-      include: { actor: true, store: true },
-      orderBy: { createdAt: 'desc' },
-      take: limit,
-    })
+    const where = {
+      ...(storeId ? { storeId } : allowed ? { storeId: { in: allowed } } : {}),
+      ...(action ? { action: { startsWith: action } } : {}),
+      ...(q
+        ? {
+            OR: [
+              { action: { contains: q, mode: 'insensitive' as const } },
+              { detail: { contains: q, mode: 'insensitive' as const } },
+              { actor: { name: { contains: q, mode: 'insensitive' as const } } },
+              { store: { name: { contains: q, mode: 'insensitive' as const } } },
+              { store: { code: { contains: q, mode: 'insensitive' as const } } },
+            ],
+          }
+        : {}),
+      ...(from || to ? { createdAt: { gte: from, lte: to } } : {}),
+    }
+    const [total, items] = await Promise.all([
+      prisma.auditLog.count({ where }),
+      prisma.auditLog.findMany({
+        where,
+        include: { actor: true, store: true },
+        orderBy: { createdAt: 'desc' },
+        skip: (page - 1) * limit,
+        take: limit,
+      }),
+    ])
     res.json({
+      total,
+      page,
+      limit,
       items: items.map((item) => ({
         id: item.id,
         action: item.action,

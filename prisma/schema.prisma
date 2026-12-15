@@ -129,6 +129,69 @@ enum TransferStatus {
   received
 }
 
+enum ScanMethod {
+  barcode
+  ocr
+  vision
+  manual
+}
+
+enum ScanResultStatus {
+  exact
+  possible
+  unidentified
+  pending_review
+  failed
+}
+
+enum PendingMedicineStatus {
+  pending
+  under_review
+  needs_review
+  needs_information
+  approved
+  rejected
+  linked
+}
+
+enum MedicineReportStatus {
+  open
+  investigating
+  resolved
+  rejected
+  needs_information
+}
+
+enum ScannerAssistanceStatus {
+  open
+  assigned
+  in_progress
+  waiting_customer
+  resolved
+  closed
+}
+
+enum AllergyMatchStatus {
+  matched
+  manual
+  uncertain
+}
+
+enum SafetyVerificationStatus {
+  unverified
+  verified
+  rejected
+  incomplete
+}
+
+enum InteractionSeverity {
+  minor
+  moderate
+  major
+  contraindicated
+  unknown
+}
+
 model User {
   id                      String                 @id @default(cuid())
   email                   String                 @unique
@@ -146,12 +209,22 @@ model User {
   deskRole                DeskRole               @default(ORDER_STAFF)
   storeId                 String?
   store                   Store?                 @relation("StaffStore", fields: [storeId], references: [id])
-  canChangePrice          Boolean                @default(false)
-  canRefund               Boolean                @default(false)
+  canChangePrice             Boolean                @default(false)
+  canRefund                  Boolean                @default(false)
+  canVerifyMedicines         Boolean                @default(false)
+  canModerateProductReviews  Boolean                @default(false)
   passwordResetToken      String?
   passwordResetExpires    DateTime?
   /** When false, reorder/refill reminder scheduler skips this customer. */
   reorderRemindersEnabled Boolean                @default(true)
+  /** Customer UI language preference: en | ur */
+  preferredLanguage       String                 @default("en")
+  /**
+   * Notification preference flags (scanner + inbox). Example:
+   * { scannerAssistance: true, scannerReports: true, scannerReviews: true, prescriptions: true }
+   * Missing keys default to true. Never put medical detail into push/lock-screen text.
+   */
+  notificationPrefs       Json                   @default("{}")
   createdAt               DateTime               @default(now())
   orders                  Order[]
   threads                 MessageThread[]
@@ -172,6 +245,20 @@ model User {
   riderNotifications      RiderNotification[]
   storeReviews            StoreReview[]
   codReconciliations      CodReconciliation[]
+  scanHistory             ScanHistory[]
+  pendingMedicines        PendingMedicine[]      @relation("PendingMedicineCreator")
+  pendingMedicineReviews  PendingMedicine[]      @relation("PendingMedicineReviewer")
+  creditAccounts          CustomerCreditAccount[]
+  medicineInfoReports     MedicineInfoReport[]   @relation("MedicineReportCustomer")
+  medicineInfoReviews     MedicineInfoReport[]   @relation("MedicineReportReviewer")
+  scannerAssistance       ScannerAssistanceRequest[] @relation("ScannerAssistanceCustomer")
+  scannerAssistanceAssigned ScannerAssistanceRequest[] @relation("ScannerAssistanceAssignee")
+  customerAllergies       CustomerAllergy[]
+  customerMedications     CustomerMedication[]
+  monographReviews        MedicineMonograph[] @relation("MonographReviewer")
+  interactionReviews      DrugInteraction[]   @relation("InteractionReviewer")
+  productReviews          ProductReview[]     @relation("CustomerProductReviews")
+  moderatedProductReviews ProductReview[]     @relation("ModeratedProductReviews")
 }
 
 model CheckoutGroup {
@@ -228,8 +315,10 @@ model StoreAssignment {
   storeId        String
   store          Store    @relation(fields: [storeId], references: [id], onDelete: Cascade)
   deskRole       DeskRole
-  canChangePrice Boolean  @default(false)
-  canRefund      Boolean  @default(false)
+  canChangePrice             Boolean  @default(false)
+  canRefund                  Boolean  @default(false)
+  canVerifyMedicines         Boolean  @default(false)
+  canModerateProductReviews  Boolean  @default(false)
   createdAt      DateTime @default(now())
 
   @@unique([userId, storeId])
@@ -243,8 +332,10 @@ model StaffInvite {
   storeId        String
   store          Store        @relation(fields: [storeId], references: [id], onDelete: Cascade)
   deskRole       DeskRole
-  canChangePrice Boolean      @default(false)
-  canRefund      Boolean      @default(false)
+  canChangePrice             Boolean      @default(false)
+  canRefund                  Boolean      @default(false)
+  canVerifyMedicines         Boolean      @default(false)
+  canModerateProductReviews  Boolean      @default(false)
   status         InviteStatus @default(pending)
   token          String       @unique
   invitedById    String
@@ -347,8 +438,19 @@ model Store {
   deliveryOptions  StoreDeliveryOption[]
   audits           AuditLog[]
   storeReviews     StoreReview[]
+  productReviews   ProductReview[]
   messageThreads   MessageThread[]
   codSubmissions   CodCashSubmission[]
+  creditAccounts   CustomerCreditAccount[]
+  creditLedger     CreditLedgerEntry[]
+  accounts         Account[]
+  journalEntries   JournalEntry[]
+  bankAccounts     BankAccount[]
+  bankTransactions BankTransaction[]
+  expenseCategories ExpenseCategory[]
+  expenses         Expense[]
+  doctors          Doctor[]
+  doctorReferrals  DoctorReferral[]
 }
 
 model StoreDeliveryOption {
@@ -473,19 +575,26 @@ model Product {
   categoryRef       Category?        @relation(fields: [categoryId], references: [id], onDelete: SetNull)
   companyId         String?
   company           Company?         @relation(fields: [companyId], references: [id], onDelete: SetNull)
+  /// Optional link to canonical medicine identity (variants stay as separate Products).
+  medicineId        String?
+  medicine          Medicine?        @relation(fields: [medicineId], references: [id], onDelete: SetNull)
   unitLabel         String           @default("1 unit")
   description       String           @default("")
   imageUrl          String           @default("")
   price             Decimal          @db.Decimal(12, 2)
+  costPrice         Decimal?         @db.Decimal(12, 2)
   stock             Int              @default(0)
   batch             String           @default("")
   expiry            String           @default("")
+  rackLocation      String           @default("")
   held              Boolean          @default(false)
   onlineSale        Boolean          @default(true)
   published         Boolean          @default(true)
   rxRequired        Boolean          @default(false)
   lowStockAlerts    Boolean          @default(true)
   lowStockThreshold Int?
+  rating            Float            @default(0)
+  reviewCount       Int              @default(0)
   createdAt         DateTime         @default(now())
   updatedAt         DateTime         @updatedAt
   orderItems        OrderItem[]
@@ -493,6 +602,8 @@ model Product {
   batches           InventoryBatch[]
   stockMovements    StockMovement[]
   favorites         CustomerFavorite[]
+  scanHistory       ScanHistory[]
+  productReviews    ProductReview[]
 
   @@unique([storeId, sku])
   @@unique([storeId, barcode])
@@ -503,6 +614,262 @@ model Product {
   @@index([barcode])
   @@index([categoryId])
   @@index([companyId])
+  @@index([medicineId])
+}
+
+/// Canonical medicine identity. Sellable variants remain Product rows (strength/form/pack/price/stock).
+model Medicine {
+  id             String            @id @default(cuid())
+  canonicalName  String
+  genericName    String            @default("")
+  brand          String            @default("")
+  manufacturer   String            @default("")
+  strength       String            @default("")
+  dosageForm     String            @default("")
+  createdAt      DateTime          @default(now())
+  updatedAt      DateTime          @updatedAt
+  products       Product[]
+  pendingLinks   PendingMedicine[] @relation("PendingLinkedMedicine")
+  scanHistory    ScanHistory[]
+  infoReports    MedicineInfoReport[]
+  assistance     ScannerAssistanceRequest[]
+  allergies      CustomerAllergy[]
+  medications    CustomerMedication[]
+  monograph      MedicineMonograph?
+  interactionsA  DrugInteraction[] @relation("InteractionMedicineA")
+  interactionsB  DrugInteraction[] @relation("InteractionMedicineB")
+
+  @@index([canonicalName])
+  @@index([genericName])
+  @@index([brand])
+}
+
+/// Structured customer allergy. Legacy User.allergies free-text is preserved separately.
+model CustomerAllergy {
+  id              String            @id @default(cuid())
+  customerId      String
+  customer        User              @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  medicineId      String?
+  medicine        Medicine?         @relation(fields: [medicineId], references: [id], onDelete: SetNull)
+  genericName     String            @default("")
+  enteredName     String
+  reaction        String            @default("")
+  matchStatus     AllergyMatchStatus @default(manual)
+  legacyImported  Boolean           @default(false)
+  createdAt       DateTime          @default(now())
+  updatedAt       DateTime          @updatedAt
+
+  @@index([customerId, createdAt])
+  @@index([genericName])
+  @@index([medicineId])
+  @@unique([customerId, medicineId, enteredName])
+}
+
+/// Medicines the customer currently takes (for interaction checks). Not auto-filled from every scan.
+model CustomerMedication {
+  id           String             @id @default(cuid())
+  customerId   String
+  customer     User               @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  medicineId   String?
+  medicine     Medicine?          @relation(fields: [medicineId], references: [id], onDelete: SetNull)
+  productId    String?
+  enteredName  String
+  genericName  String             @default("")
+  matchStatus  AllergyMatchStatus @default(manual)
+  active       Boolean            @default(true)
+  createdAt    DateTime           @default(now())
+  updatedAt    DateTime           @updatedAt
+
+  @@index([customerId, active])
+  @@index([medicineId])
+  @@unique([customerId, medicineId, enteredName])
+}
+
+/// Verified medical information linked to Medicine identity (not store Product stock).
+model MedicineMonograph {
+  id                 String                   @id @default(cuid())
+  medicineId         String                   @unique
+  medicine           Medicine                 @relation(fields: [medicineId], references: [id], onDelete: Cascade)
+  genericName        String                   @default("")
+  brandNames         String                   @default("")
+  activeIngredients  String                   @default("")
+  strengthForm       String                   @default("")
+  indications        String                   @default("")
+  commonSideEffects  String                   @default("")
+  seriousWarnings    String                   @default("")
+  precautions        String                   @default("")
+  storage            String                   @default("")
+  rxRequiredNote     String                   @default("")
+  contraindications  String                   @default("")
+  sourceName         String                   @default("")
+  sourceReference    String                   @default("")
+  verificationStatus SafetyVerificationStatus @default(unverified)
+  lastVerifiedAt     DateTime?
+  reviewerId         String?
+  reviewer           User?                    @relation("MonographReviewer", fields: [reviewerId], references: [id], onDelete: SetNull)
+  reviewNotes        String                   @default("")
+  createdAt          DateTime                 @default(now())
+  updatedAt          DateTime                 @updatedAt
+
+  @@index([verificationStatus])
+}
+
+/// Admin/pharmacist-verified interaction record. Never invent pairs.
+model DrugInteraction {
+  id                 String                   @id @default(cuid())
+  ingredientA        String
+  ingredientB        String
+  medicineAId        String?
+  medicineA          Medicine?                @relation("InteractionMedicineA", fields: [medicineAId], references: [id], onDelete: SetNull)
+  medicineBId        String?
+  medicineB          Medicine?                @relation("InteractionMedicineB", fields: [medicineBId], references: [id], onDelete: SetNull)
+  severity           InteractionSeverity      @default(unknown)
+  summary            String
+  concern            String                   @default("")
+  nextStep           String                   @default("Talk to a pharmacist before combining these medicines.")
+  sourceName         String                   @default("")
+  sourceReference    String                   @default("")
+  verificationStatus SafetyVerificationStatus @default(unverified)
+  lastVerifiedAt     DateTime?
+  reviewerId         String?
+  reviewer           User?                    @relation("InteractionReviewer", fields: [reviewerId], references: [id], onDelete: SetNull)
+  reviewNotes        String                   @default("")
+  pairKey            String                   @unique
+  createdAt          DateTime                 @default(now())
+  updatedAt          DateTime                 @updatedAt
+
+  @@index([ingredientA])
+  @@index([ingredientB])
+  @@index([verificationStatus, severity])
+}
+
+/// Non-sellable intake for unknown scans. Approval does not create stock or price.
+model PendingMedicine {
+  id                     String                @id @default(cuid())
+  status                 PendingMedicineStatus @default(pending)
+  barcode                String?
+  nameHint               String                @default("")
+  brandHint              String                @default("")
+  genericHint            String                @default("")
+  strengthHint           String                @default("")
+  formHint               String                @default("")
+  manufacturerHint       String                @default("")
+  packSizeHint           String                @default("")
+  ocrText                String                @default("")
+  imageUrl               String                @default("")
+  imageHash              String                @default("")
+  /// Stable dedupe key (barcode or normalized identity attributes).
+  fingerprint            String                @unique
+  missingFields          Json                  @default("[]")
+  sourceRefs             Json                  @default("{}")
+  linkedMedicineId       String?
+  linkedMedicine         Medicine?             @relation("PendingLinkedMedicine", fields: [linkedMedicineId], references: [id], onDelete: SetNull)
+  uncertainDuplicateOfId String?
+  uncertainDuplicateOf   PendingMedicine?      @relation("PendingUncertainDup", fields: [uncertainDuplicateOfId], references: [id], onDelete: SetNull)
+  uncertainDuplicates    PendingMedicine[]     @relation("PendingUncertainDup")
+  createdByCustomerId    String?
+  createdByCustomer      User?                 @relation("PendingMedicineCreator", fields: [createdByCustomerId], references: [id], onDelete: SetNull)
+  storeId                String?
+  reviewerId             String?
+  reviewer               User?                 @relation("PendingMedicineReviewer", fields: [reviewerId], references: [id], onDelete: SetNull)
+  reviewNotes            String                @default("")
+  reviewedAt             DateTime?
+  createdAt              DateTime              @default(now())
+  updatedAt              DateTime              @updatedAt
+  scanHistory            ScanHistory[]
+  infoReports            MedicineInfoReport[]
+  assistance             ScannerAssistanceRequest[]
+
+  @@index([status, createdAt])
+  @@index([barcode])
+  @@index([createdByCustomerId])
+}
+
+/// Customer-submitted incorrect medicine information (does not auto-edit catalog).
+model MedicineInfoReport {
+  id                String               @id @default(cuid())
+  status            MedicineReportStatus @default(open)
+  category          String
+  description       String
+  customerId        String
+  customer          User                 @relation("MedicineReportCustomer", fields: [customerId], references: [id], onDelete: Cascade)
+  productId         String?
+  medicineId        String?
+  medicine          Medicine?            @relation(fields: [medicineId], references: [id], onDelete: SetNull)
+  pendingMedicineId String?
+  pendingMedicine   PendingMedicine?     @relation(fields: [pendingMedicineId], references: [id], onDelete: SetNull)
+  scanHistoryId     String?
+  fingerprint       String               @default("")
+  reviewerId        String?
+  reviewer          User?                @relation("MedicineReportReviewer", fields: [reviewerId], references: [id], onDelete: SetNull)
+  resolutionNotes   String               @default("")
+  resolvedAt        DateTime?
+  createdAt         DateTime             @default(now())
+  updatedAt         DateTime             @updatedAt
+
+  @@index([status, createdAt])
+  @@index([customerId, createdAt])
+  @@index([fingerprint])
+  @@index([productId])
+}
+
+/// Scanner-origin pharmacist assistance, linked to existing MessageThread when possible.
+model ScannerAssistanceRequest {
+  id                String                   @id @default(cuid())
+  status            ScannerAssistanceStatus  @default(open)
+  question          String
+  context           String                   @default("")
+  customerId        String
+  customer          User                     @relation("ScannerAssistanceCustomer", fields: [customerId], references: [id], onDelete: Cascade)
+  storeId           String?
+  threadId          String?
+  productId         String?
+  medicineId        String?
+  medicine          Medicine?                @relation(fields: [medicineId], references: [id], onDelete: SetNull)
+  pendingMedicineId String?
+  pendingMedicine   PendingMedicine?         @relation(fields: [pendingMedicineId], references: [id], onDelete: SetNull)
+  scanHistoryId     String?
+  assignedToId      String?
+  assignedTo        User?                    @relation("ScannerAssistanceAssignee", fields: [assignedToId], references: [id], onDelete: SetNull)
+  resolutionNotes   String                   @default("")
+  resolvedAt        DateTime?
+  createdAt         DateTime                 @default(now())
+  updatedAt         DateTime                 @updatedAt
+
+  @@index([status, createdAt])
+  @@index([customerId, createdAt])
+  @@index([storeId])
+  @@index([threadId])
+}
+
+model ScanHistory {
+  id                String           @id @default(cuid())
+  customerId        String
+  customer          User             @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  method            ScanMethod
+  barcode           String?
+  queryText         String           @default("")
+  ocrTextPreview    String           @default("")
+  imageUrl          String           @default("")
+  status            ScanResultStatus
+  matchLabel        String           @default("")
+  productId         String?
+  product           Product?         @relation(fields: [productId], references: [id], onDelete: SetNull)
+  medicineId        String?
+  medicine          Medicine?        @relation(fields: [medicineId], references: [id], onDelete: SetNull)
+  pendingMedicineId String?
+  pendingMedicine   PendingMedicine? @relation(fields: [pendingMedicineId], references: [id], onDelete: SetNull)
+  storeId           String?
+  meta              Json             @default("{}")
+  /// Client-generated idempotency key for offline sync retries (unique per customer when set).
+  clientId          String?
+  createdAt         DateTime         @default(now())
+
+  @@unique([customerId, clientId])
+  @@index([customerId, createdAt])
+  @@index([status])
+  @@index([productId])
+  @@index([barcode])
 }
 
 model InventoryBatch {
@@ -514,6 +881,7 @@ model InventoryBatch {
   batchNumber String   @default("")
   quantity    Int
   expiry      String
+  unitCost    Decimal? @db.Decimal(12, 2)
   createdAt   DateTime @default(now())
   updatedAt   DateTime @default(now()) @updatedAt
 
@@ -625,6 +993,8 @@ model Order {
   deliveredAt          DateTime?
   productSubtotal      Decimal             @db.Decimal(12, 2)
   deliveryCharge       Decimal             @db.Decimal(12, 2)
+  taxRate              Decimal?            @db.Decimal(5, 2)
+  taxAmount            Decimal?            @db.Decimal(12, 2)
   serviceCharge        Decimal             @db.Decimal(12, 2)
   bfpCharge            Decimal             @db.Decimal(12, 2)
   discount             Decimal             @default(0) @db.Decimal(12, 2)
@@ -635,6 +1005,7 @@ model Order {
   activities           OrderActivity[]
   messages             OrderMessage[]
   storeReview          StoreReview?
+  productReviews       ProductReview[]
   codSubmissionItem    CodCashSubmissionItem?
   deliveryProofs       DeliveryProof[]
 
@@ -730,6 +1101,43 @@ model StoreReview {
   @@index([customerId, createdAt])
 }
 
+enum ProductReviewStatus {
+  pending
+  approved
+  rejected
+}
+
+model ProductReview {
+  id              String              @id @default(cuid())
+  orderId         String
+  order           Order               @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  orderItemId     String              @unique
+  orderItem       OrderItem           @relation(fields: [orderItemId], references: [id], onDelete: Cascade)
+  productId       String?
+  product         Product?            @relation(fields: [productId], references: [id], onDelete: SetNull)
+  storeId         String
+  store           Store               @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  customerId      String
+  customer        User                @relation("CustomerProductReviews", fields: [customerId], references: [id], onDelete: Cascade)
+  productName     String
+  productImageUrl String              @default("")
+  rating          Int
+  comment         String
+  photos          Json                @default("[]")
+  status          ProductReviewStatus @default(pending)
+  moderationNotes String              @default("")
+  moderatedById   String?
+  moderatedBy     User?               @relation("ModeratedProductReviews", fields: [moderatedById], references: [id], onDelete: SetNull)
+  moderatedAt     DateTime?
+  createdAt       DateTime            @default(now())
+  updatedAt       DateTime            @updatedAt
+
+  @@index([productId, status, createdAt])
+  @@index([customerId, createdAt])
+  @@index([storeId, status, createdAt])
+  @@index([status, createdAt])
+}
+
 model OrderMessage {
   id         String   @id @default(cuid())
   orderId    String
@@ -762,9 +1170,12 @@ model OrderItem {
   product   Product? @relation(fields: [productId], references: [id], onDelete: SetNull)
   name      String
   sku       String
-  unitPrice Decimal  @db.Decimal(12, 2)
-  quantity  Int
-  lineTotal Decimal  @db.Decimal(12, 2)
+  unitPrice     Decimal        @db.Decimal(12, 2)
+  unitCost      Decimal?       @db.Decimal(12, 2)
+  totalCost     Decimal?       @db.Decimal(12, 2)
+  quantity      Int
+  lineTotal     Decimal        @db.Decimal(12, 2)
+  productReview ProductReview?
 }
 
 model OrderCharge {
@@ -985,6 +1396,8 @@ model PurchaseInvoice {
   storeId     String
   status      PurchaseStatus    @default(draft)
   note        String            @default("")
+  taxRate     Decimal?          @db.Decimal(5, 2)
+  taxAmount   Decimal?          @db.Decimal(12, 2)
   createdById String?
   receivedAt  DateTime?
   createdAt   DateTime          @default(now())
@@ -1032,6 +1445,7 @@ model StockTransfer {
   batchNumber    String
   expiry         String
   quantity       Int
+  unitCost       Decimal?       @db.Decimal(12, 2)
   status         TransferStatus @default(in_transit)
   requestId      String?        @unique
   dispatchedById String?
@@ -1041,4 +1455,368 @@ model StockTransfer {
 
   @@index([fromStoreId, status])
   @@index([toStoreId, status])
+}
+
+model SalesReturn {
+  id            String   @id @default(cuid())
+  returnNumber  String   @unique
+  orderId       String
+  orderNumber   String
+  storeId       String
+  customerId    String
+  processedById String?
+  reason        String   @default("")
+  refundAmount  Decimal  @db.Decimal(12, 2)
+  taxRate       Decimal? @db.Decimal(5, 2)
+  taxAmount     Decimal? @db.Decimal(12, 2)
+  restocked     Boolean  @default(true)
+  items         Json     @default("[]")
+  createdAt     DateTime @default(now())
+
+  @@index([storeId, createdAt])
+  @@index([orderId])
+  @@index([orderNumber])
+}
+
+model CashShift {
+  id           String    @id @default(cuid())
+  storeId      String
+  openedById   String?
+  closedById   String?
+  status       String    @default("open")
+  openingCash  Decimal   @db.Decimal(12, 2)
+  cashSales    Decimal   @default(0) @db.Decimal(12, 2)
+  refundsTotal Decimal   @default(0) @db.Decimal(12, 2)
+  expectedCash Decimal   @default(0) @db.Decimal(12, 2)
+  countedCash  Decimal?  @db.Decimal(12, 2)
+  variance     Decimal?  @db.Decimal(12, 2)
+  notes        String    @default("")
+  openedAt     DateTime  @default(now())
+  closedAt     DateTime?
+
+  @@index([storeId, status])
+  @@index([storeId, openedAt])
+}
+
+enum CreditAccountType {
+  registered
+  walk_in
+}
+
+enum CreditAccountStatus {
+  active
+  suspended
+}
+
+enum CreditLedgerType {
+  credit_sale
+  payment
+  return_credit
+  adjustment
+}
+
+model CustomerCreditAccount {
+  id                String              @id @default(cuid())
+  storeId           String
+  store             Store               @relation(fields: [storeId], references: [id])
+  customerId        String?
+  customer          User?               @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  customerType      CreditAccountType
+  customerName      String
+  phone             String
+  address           String              @default("")
+  notes             String              @default("")
+  creditLimit       Decimal             @default(0) @db.Decimal(12, 2)
+  currentBalance    Decimal             @default(0) @db.Decimal(12, 2)
+  status            CreditAccountStatus @default(active)
+  dueDays           Int?
+  lastTransactionAt DateTime?
+  createdById       String?
+  createdAt         DateTime            @default(now())
+  updatedAt         DateTime            @updatedAt
+  entries           CreditLedgerEntry[]
+
+  @@unique([storeId, customerId])
+  @@unique([storeId, phone])
+  @@index([storeId, status])
+  @@index([storeId, currentBalance])
+}
+
+model CreditLedgerEntry {
+  id            String                @id @default(cuid())
+  accountId     String
+  account       CustomerCreditAccount @relation(fields: [accountId], references: [id])
+  storeId       String
+  store         Store                 @relation(fields: [storeId], references: [id])
+  entryType     CreditLedgerType
+  debit         Decimal               @default(0) @db.Decimal(12, 2)
+  credit        Decimal               @default(0) @db.Decimal(12, 2)
+  balanceAfter  Decimal               @db.Decimal(12, 2)
+  paymentMethod String                @default("")
+  receiptNumber String?               @unique
+  reference     String                @default("")
+  notes         String                @default("")
+  orderId       String?
+  orderNumber   String                @default("")
+  salesReturnId String?
+  cashShiftId   String?
+  requestId     String?               @unique
+  dueDate       DateTime?
+  createdById   String?
+  occurredAt    DateTime              @default(now())
+  createdAt     DateTime              @default(now())
+
+  @@index([accountId, occurredAt])
+  @@index([storeId, occurredAt])
+  @@index([orderId])
+}
+
+enum AccountType {
+  asset
+  liability
+  equity
+  revenue
+  expense
+}
+
+enum VoucherType {
+  journal
+  payment
+  receipt
+  contra
+  auto_pos
+  auto_return
+  auto_purchase
+  auto_supplier_payment
+  auto_khata_payment
+  auto_expense
+  auto_cod
+}
+
+enum JournalStatus {
+  posted
+  reversed
+}
+
+enum BankTxType {
+  deposit
+  withdrawal
+  transfer_in
+  transfer_out
+}
+
+enum ReconcileStatus {
+  unmatched
+  matched
+  reconciled
+}
+
+enum ExpenseStatus {
+  draft
+  approved
+  paid
+  rejected
+}
+
+model Account {
+  id          String        @id @default(cuid())
+  storeId     String
+  store       Store         @relation(fields: [storeId], references: [id])
+  code        String
+  name        String
+  type        AccountType
+  parentId    String?
+  parent      Account?      @relation("AccountHierarchy", fields: [parentId], references: [id], onDelete: SetNull)
+  children    Account[]     @relation("AccountHierarchy")
+  description String        @default("")
+  isSystem    Boolean       @default(false)
+  active      Boolean       @default(true)
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+  lines       JournalLine[]
+  bankAccount BankAccount?
+  expenses    Expense[]
+
+  @@unique([storeId, code])
+  @@index([storeId, type])
+}
+
+model JournalEntry {
+  id              String        @id @default(cuid())
+  storeId         String
+  store           Store         @relation(fields: [storeId], references: [id])
+  entryNumber     String        @unique
+  voucherType     VoucherType   @default(journal)
+  status          JournalStatus @default(posted)
+  entryDate       DateTime      @default(now())
+  reference       String        @default("")
+  description     String        @default("")
+  sourceType      String        @default("")
+  sourceId        String        @default("")
+  idempotencyKey  String?       @unique
+  reversedEntryId String?       @unique
+  reversedEntry   JournalEntry? @relation("JournalReversal", fields: [reversedEntryId], references: [id], onDelete: SetNull)
+  reversalOf      JournalEntry? @relation("JournalReversal")
+  createdById     String?
+  createdAt       DateTime      @default(now())
+  lines           JournalLine[]
+
+  @@index([storeId, entryDate])
+  @@index([storeId, voucherType])
+}
+
+model JournalLine {
+  id          String       @id @default(cuid())
+  entryId     String
+  entry       JournalEntry @relation(fields: [entryId], references: [id], onDelete: Cascade)
+  accountId   String
+  account     Account      @relation(fields: [accountId], references: [id])
+  debit       Decimal      @default(0) @db.Decimal(12, 2)
+  credit      Decimal      @default(0) @db.Decimal(12, 2)
+  memo        String       @default("")
+
+  @@index([accountId])
+  @@index([entryId])
+}
+
+model BankAccount {
+  id             String            @id @default(cuid())
+  storeId        String
+  store          Store             @relation(fields: [storeId], references: [id])
+  accountId      String            @unique
+  glAccount      Account           @relation(fields: [accountId], references: [id])
+  bankName       String
+  accountTitle   String
+  accountNumber  String
+  branchCode     String            @default("")
+  openingBalance Decimal           @default(0) @db.Decimal(12, 2)
+  active         Boolean           @default(true)
+  createdAt      DateTime          @default(now())
+  updatedAt      DateTime          @updatedAt
+  transactions   BankTransaction[]
+
+  @@index([storeId, active])
+}
+
+model BankTransaction {
+  id              String          @id @default(cuid())
+  bankAccountId   String
+  bankAccount     BankAccount     @relation(fields: [bankAccountId], references: [id])
+  storeId         String
+  store           Store           @relation(fields: [storeId], references: [id])
+  txType          BankTxType
+  amount          Decimal         @db.Decimal(12, 2)
+  txDate          DateTime        @default(now())
+  reference       String          @default("")
+  description     String          @default("")
+  reconcileStatus ReconcileStatus @default(unmatched)
+  reconciledAt    DateTime?
+  reconciledById  String?
+  journalEntryId  String?
+  idempotencyKey  String?         @unique
+  createdById     String?
+  createdAt       DateTime        @default(now())
+
+  @@index([bankAccountId, txDate])
+  @@index([storeId, reconcileStatus])
+}
+
+model ExpenseCategory {
+  id          String    @id @default(cuid())
+  storeId     String
+  store       Store     @relation(fields: [storeId], references: [id])
+  name        String
+  description String    @default("")
+  active      Boolean   @default(true)
+  createdAt   DateTime  @default(now())
+  expenses    Expense[]
+
+  @@unique([storeId, name])
+}
+
+model Expense {
+  id             String          @id @default(cuid())
+  storeId        String
+  store          Store           @relation(fields: [storeId], references: [id])
+  expenseNumber  String          @unique
+  categoryId     String
+  category       ExpenseCategory @relation(fields: [categoryId], references: [id])
+  accountId      String
+  expenseAccount Account         @relation(fields: [accountId], references: [id])
+  paymentSource  String          @default("Cash")
+  bankAccountId  String?
+  amount         Decimal         @db.Decimal(12, 2)
+  expenseDate    DateTime        @default(now())
+  reference      String          @default("")
+  description    String          @default("")
+  attachmentUrl  String          @default("")
+  status         ExpenseStatus   @default(approved)
+  approvedById   String?
+  paidAt         DateTime?
+  journalEntryId String?
+  idempotencyKey String?         @unique
+  createdById    String?
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+
+  @@index([storeId, expenseDate])
+  @@index([storeId, status])
+}
+
+model Doctor {
+  id           String           @id @default(cuid())
+  storeId      String
+  store        Store            @relation(fields: [storeId], references: [id])
+  name         String
+  specialty    String           @default("")
+  clinic       String           @default("")
+  phone        String           @default("")
+  email        String           @default("")
+  licenseNo    String           @default("")
+  commissionPct Decimal         @default(0) @db.Decimal(5, 2)
+  notes        String           @default("")
+  active       Boolean          @default(true)
+  createdAt    DateTime         @default(now())
+  updatedAt    DateTime         @updatedAt
+  referrals    DoctorReferral[]
+
+  @@index([storeId, active])
+  @@index([storeId, name])
+}
+
+model DoctorReferral {
+  id             String   @id @default(cuid())
+  doctorId       String
+  doctor         Doctor   @relation(fields: [doctorId], references: [id], onDelete: Cascade)
+  storeId        String
+  store          Store    @relation(fields: [storeId], references: [id])
+  patientName    String
+  patientPhone   String   @default("")
+  prescriptionNo String   @default("")
+  orderAmount    Decimal  @default(0) @db.Decimal(12, 2)
+  notes          String   @default("")
+  referredAt     DateTime @default(now())
+  createdById    String?
+  createdAt      DateTime @default(now())
+
+  @@index([doctorId, referredAt])
+  @@index([storeId, referredAt])
+}
+
+model BackupRecord {
+  id             String    @id @default(cuid())
+  filename       String    @unique
+  backupType     String    @default("pg_dump")
+  sizeBytes      Int       @default(0)
+  sha256         String    @default("")
+  status         String    @default("completed")
+  tableCount     Int       @default(0)
+  storageDir     String    @default("private-backups")
+  notes          String    @default("")
+  createdById    String?
+  createdByEmail String    @default("")
+  verifiedAt     DateTime?
+  createdAt      DateTime  @default(now())
+
+  @@index([createdAt])
 }

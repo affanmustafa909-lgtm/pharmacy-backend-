@@ -19,6 +19,34 @@ function orderNumberFromData(data: unknown): string | null {
   return null
 }
 
+type NotificationPrefs = {
+  scannerAssistance?: boolean
+  scannerReports?: boolean
+  scannerReviews?: boolean
+  prescriptions?: boolean
+}
+
+function prefsAllow(type: string, prefs: NotificationPrefs) {
+  if (type.startsWith('scanner_assistance') || type === 'scanner_assistance_status') {
+    return prefs.scannerAssistance !== false
+  }
+  if (type.startsWith('scanner_report') || type === 'scanner_report_status') {
+    return prefs.scannerReports !== false
+  }
+  if (
+    type.startsWith('scanner_medicine') ||
+    type === 'scanner_needs_information' ||
+    type === 'scanner_medicine_verified'
+  ) {
+    return prefs.scannerReviews !== false
+  }
+  if (type.startsWith('prescription') || type.includes('rx_')) {
+    return prefs.prescriptions !== false
+  }
+  return true
+}
+
+/** Customer inbox only — no customer FCM path exists. Keep bodies free of medical detail. */
 export async function notifyCustomer(input: {
   customerId: string
   type: string
@@ -26,6 +54,14 @@ export async function notifyCustomer(input: {
   body: string
   data?: Prisma.InputJsonValue
 }) {
+  const user = await prisma.user.findUnique({
+    where: { id: input.customerId },
+    select: { notificationPrefs: true },
+  })
+  const prefs = asDataRecord(user?.notificationPrefs) as NotificationPrefs
+  if (!prefsAllow(input.type, prefs)) {
+    return null
+  }
   return prisma.customerNotification.create({
     data: {
       customerId: input.customerId,

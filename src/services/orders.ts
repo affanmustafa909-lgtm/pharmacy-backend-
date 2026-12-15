@@ -639,12 +639,24 @@ export function mapOrderDetail(order: {
     byteSize?: number
   }>
   items: Array<{
+    id?: string
     name: string
     sku: string
     unitPrice: Prisma.Decimal
     quantity: number
     lineTotal: Prisma.Decimal
     productId: string | null
+    product?: { imageUrl: string } | null
+    productReview?: {
+      id: string
+      rating: number
+      comment: string
+      photos: unknown
+      status: string
+      moderationNotes: string
+      createdAt: Date
+      updatedAt: Date
+    } | null
   }>
   charges?: Array<{
     kind: string
@@ -743,12 +755,27 @@ export function mapOrderDetail(order: {
     prescriptionNumber: order.prescriptionNumber || null,
     itemCount: order.items.reduce((sum, item) => sum + item.quantity, 0),
     items: order.items.map((item) => ({
+      id: item.id,
       productId: item.productId,
       name: item.name,
       sku: item.sku,
+      imageUrl: item.product?.imageUrl ?? '',
       unitPrice: money(item.unitPrice),
       quantity: item.quantity,
       lineTotal: money(item.lineTotal),
+      productReview: item.productReview
+        ? {
+            id: item.productReview.id,
+            rating: item.productReview.rating,
+            comment: item.productReview.comment,
+            photos: Array.isArray(item.productReview.photos) ? item.productReview.photos : [],
+            status: item.productReview.status,
+            moderationNotes: item.productReview.moderationNotes,
+            canEdit: item.productReview.status !== 'approved',
+            createdAt: item.productReview.createdAt.toISOString(),
+            updatedAt: item.productReview.updatedAt.toISOString(),
+          }
+        : null,
     })),
     charges: (order.charges ?? []).map((charge) => ({
       kind: charge.kind,

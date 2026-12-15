@@ -17,15 +17,11 @@ export function errorHandler(
 
   console.error('BACKEND ERROR:', err)
 
-  if (process.env.NODE_ENV !== 'production') {
-    const error = err instanceof Error ? err : new Error(String(err))
-    res.status(500).json({
-      message: error.message,
-      name: error.name,
-      stack: error.stack,
-    })
-    return
-  }
-
-  res.status(500).json({ message: 'Something went wrong' })
+  // Never leak Prisma/SQL internals or filesystem paths to mobile clients.
+  const raw = err instanceof Error ? err.message : String(err)
+  const looksInternal = /prisma\.|invalid `prism|E:\\|ENOENT|SQLSTATE|invocation in/i.test(raw)
+  res.status(500).json({
+    message: looksInternal ? 'Server error. Please try again.' : raw || 'Something went wrong',
+    code: 'INTERNAL_ERROR',
+  })
 }

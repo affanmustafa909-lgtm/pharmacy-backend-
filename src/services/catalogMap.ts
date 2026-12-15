@@ -16,6 +16,7 @@ export function mapCatalogProduct(
     storeName: product.store?.name ?? '',
     sku: product.sku,
     barcode: product.barcode || '',
+    medicineId: product.medicineId || null,
     name: product.name,
     brand: product.brand,
     companyId: product.companyId || product.company?.id || null,
@@ -36,6 +37,8 @@ export function mapCatalogProduct(
     outOfStock: product.stock <= 0 || expired,
     stock: product.stock,
     rxRequired: product.rxRequired,
+    rating: Number(product.rating || 0),
+    reviewCount: Number(product.reviewCount || 0),
   }
 }
 

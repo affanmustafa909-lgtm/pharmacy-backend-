@@ -74,6 +74,7 @@ const profileUpdateSchema = z.object({
   dateOfBirth: z.string().trim().max(30).optional(),
   gender: z.string().trim().max(30).optional(),
   allergies: z.string().trim().max(300).optional(),
+  preferredLanguage: z.enum(['en', 'ur']).optional(),
 })
 
 async function buildUserPayload(user: {
@@ -86,11 +87,14 @@ async function buildUserPayload(user: {
   gender: string
   allergies: string
   profilePhoto: string | null
+  preferredLanguage?: string
   role: 'ADMIN' | 'STAFF' | 'CUSTOMER' | 'RIDER'
   storeId: string | null
   deskRole: 'OWNER' | 'STORE_MANAGER' | 'PHARMACIST' | 'ORDER_STAFF'
   canChangePrice: boolean
   canRefund: boolean
+  canVerifyMedicines?: boolean
+  canModerateProductReviews?: boolean
 }) {
   const access =
     user.role === 'RIDER'
@@ -128,12 +132,15 @@ async function buildUserPayload(user: {
       gender: user.gender,
       allergies: user.allergies,
       profilePhoto: user.profilePhoto,
+      preferredLanguage: user.preferredLanguage === 'ur' ? 'ur' : 'en',
       role: user.role,
       storeId: primaryStoreId,
       deskRole: user.role === 'ADMIN' ? 'OWNER' : user.deskRole,
       assignedStoreIds,
       canChangePrice: user.role === 'ADMIN' ? true : user.canChangePrice,
       canRefund: user.role === 'ADMIN' ? true : user.canRefund,
+      canVerifyMedicines: user.role === 'ADMIN' ? true : (user.canVerifyMedicines ?? false),
+      canModerateProductReviews: user.role === 'ADMIN' ? true : (user.canModerateProductReviews ?? false),
     },
   }
 }
@@ -428,7 +435,7 @@ authRouter.post('/change-credentials', requireAuth, async (req, res, next) => {
 authRouter.post('/login', async (req, res, next) => {
   try {
     const body = z.object({
-      email: z.string().email(),
+      email: z.string().trim().email(),
       password: z.string().min(6),
     }).parse(req.body)
 
@@ -612,6 +619,9 @@ authRouter.patch('/me', requireAuth, async (req, res, next) => {
         ...(body.dateOfBirth !== undefined ? { dateOfBirth: body.dateOfBirth } : {}),
         ...(body.gender !== undefined ? { gender: body.gender } : {}),
         ...(body.allergies !== undefined ? { allergies: body.allergies } : {}),
+        ...(body.preferredLanguage !== undefined
+          ? { preferredLanguage: body.preferredLanguage }
+          : {}),
       },
     })
 

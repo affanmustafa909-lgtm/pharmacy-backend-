@@ -80,17 +80,17 @@ export const DEFAULT_MOBILE_CONFIG: MobileConfig = {
     {
       id: 'm1',
       role: 'assistant',
-      text: 'Hi — I’m Hera AI. Ask me about medicines, side effects, or what to take for common symptoms.',
+      text: 'Hi — I’m Hera AI shopping help. I can help with catalog search and order questions. I cannot diagnose, prescribe, or suggest dosages.',
     },
     {
       id: 'm2',
       role: 'user',
-      text: 'I have a mild headache and fever. What should I take?',
+      text: 'Can you find calcium supplements in this pharmacy?',
     },
     {
       id: 'm3',
       role: 'assistant',
-      text: 'For mild headache and fever, Yakapsule 500mg is commonly recommended: 1 tablet up to 3 times a day for 5 days. Stay hydrated and rest.',
+      text: 'I can search this pharmacy’s catalog for matching products. For medical advice, dosages, or side effects, please use Pharmacist Chat or speak with a doctor.',
     },
   ],
   tracking: {
@@ -148,6 +148,18 @@ function normalizePaymentMethods(raw: unknown): MobilePaymentMethod[] {
   return next
 }
 
+/** Drop legacy demo threads that invent dosages / solicit clinical questions. */
+function sanitizeAiMessages(raw: unknown): MobileAiMessage[] {
+  const list = Array.isArray(raw) ? (raw as MobileAiMessage[]) : []
+  if (!list.length) return DEFAULT_MOBILE_CONFIG.aiMessages
+  const unsafe = list.some((message) =>
+    /\b(commonly recommended|what should i take|side effects|1 tablet|times a day)\b/i.test(
+      String(message?.text ?? ''),
+    ),
+  )
+  return unsafe ? DEFAULT_MOBILE_CONFIG.aiMessages : list
+}
+
 export function normalizeMobileConfig(raw: unknown, currencyOverride?: unknown): MobileConfig {
   const currencyConfig = buildCurrencyConfig(currencyOverride ?? 'PKR')
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -175,9 +187,7 @@ export function normalizeMobileConfig(raw: unknown, currencyOverride?: unknown):
       ? value.deliveryOptions
       : DEFAULT_MOBILE_CONFIG.deliveryOptions,
     paymentMethods: normalizePaymentMethods(value.paymentMethods),
-    aiMessages: Array.isArray(value.aiMessages) && value.aiMessages.length
-      ? value.aiMessages
-      : DEFAULT_MOBILE_CONFIG.aiMessages,
+    aiMessages: sanitizeAiMessages(value.aiMessages),
     tracking: {
       riderName: value.tracking?.riderName?.trim() || DEFAULT_MOBILE_CONFIG.tracking.riderName,
       expressEtaMinutes: Number(value.tracking?.expressEtaMinutes) || DEFAULT_MOBILE_CONFIG.tracking.expressEtaMinutes,
