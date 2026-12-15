@@ -1,11 +1,12 @@
+import { env } from '../env.js'
 import {
   customerCityInDeliveryCities,
   parseDeliveryCities,
 } from './pakistanLocation.js'
 
 export const DEFAULT_MAX_DELIVERY_DISTANCE_KM = 30
-/** Set ENFORCE_OUT_OF_CITY=true to add an extra hard gate (coverage checks always run). */
-export const ENFORCE_OUT_OF_CITY_BLOCK = process.env.ENFORCE_OUT_OF_CITY === 'true'
+/** Production defaults to on; set ENFORCE_OUT_OF_CITY=false to disable. Non-prod needs true/1. */
+export const ENFORCE_OUT_OF_CITY_BLOCK = env.enforceOutOfCity
 
 export function normalizePlaceName(value?: string | null): string {
   return String(value ?? '')

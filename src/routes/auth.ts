@@ -286,17 +286,13 @@ authRouter.post('/forgot-password', async (req, res, next) => {
       data: { passwordResetToken, passwordResetExpires },
     })
 
-    // No SMTP in local/dev — log the OTP and return it outside production for QA.
+    // No SMTP wired for password reset yet — log server-side only. Never return the code in API responses.
     console.info(`[password-reset] ${email} code=${code} expires=${passwordResetExpires.toISOString()}`)
-    const payload: { ok: true; message: string; expiresInMinutes: number; devCode?: string } = {
+    res.json({
       ok: true,
       message,
       expiresInMinutes: 15,
-    }
-    if (process.env.NODE_ENV !== 'production') {
-      payload.devCode = code
-    }
-    res.json(payload)
+    })
   } catch (error) {
     next(error instanceof z.ZodError ? new HttpError(400, 'Enter a valid email address') : error)
   }
