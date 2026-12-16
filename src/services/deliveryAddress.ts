@@ -90,13 +90,16 @@ export function assertDeliveryAddress(input: DeliveryAddressInput) {
   return { ...parsed, phone: normalizePakistanPhone(parsed.phone)!, state: normalizePakistanRegion(parsed.state)!, country: 'Pakistan', line }
 }
 
-/** Match city/area against store deliveryArea text, or allow empty deliveryArea (serves all). */
+/* Match city/area against explicitly configured store delivery zones. */
 export function storeCoversArea(
   deliveryArea: string | null | undefined,
   address: { city?: string; area?: string; line?: string },
 ) {
   const zone = String(deliveryArea ?? '').trim().toLowerCase()
-  if (!zone || zone === 'local delivery area' || zone === 'all') return true
+  if (!zone) return false
+  if (zone === 'all' || zone === 'nationwide' || zone === 'nationwide pakistan' || zone === 'pakistan') {
+    return true
+  }
   const city = String(address.city ?? '').trim().toLowerCase()
   const area = String(address.area ?? '').trim().toLowerCase()
   const hay = `${city} ${area} ${address.line ?? ''}`.toLowerCase()

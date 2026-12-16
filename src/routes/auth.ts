@@ -1,4 +1,4 @@
-﻿import { Router } from 'express'
+import { Router } from 'express'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -520,21 +520,15 @@ authRouter.post('/login', async (req, res, next) => {
     )
   }
 })
-/** Reconnects the mobile demo app to the primary saved customer account even if its email was edited. */
-authRouter.post('/customer-bootstrap', async (_req, res, next) => {
-  try {
-    if ((process.env.NODE_ENV ?? 'development') === 'production') {
-      throw new HttpError(403, 'Customer bootstrap is disabled in production')
-    }
-    const user = await prisma.user.findFirst({
-      where: { role: 'CUSTOMER' },
-      orderBy: { createdAt: 'asc' },
-    })
-    if (!user) throw new HttpError(404, 'Customer account not found')
-    res.json(await buildUserPayload(user))
-  } catch (error) {
-    next(error)
-  }
+/**
+ * Legacy unauthenticated customer JWT mint — disabled.
+ * Use POST /auth/login or /auth/register. Kept as 404 so old clients fail closed.
+ */
+authRouter.post('/customer-bootstrap', (_req, res) => {
+  res.status(404).json({
+    message: 'Customer bootstrap is disabled. Sign in with email and password.',
+    code: 'BOOTSTRAP_DISABLED',
+  })
 })
 
 authRouter.post('/store-context', requireAuth, async (req, res, next) => {
@@ -697,7 +691,7 @@ authRouter.post(
           password: z.string().min(6).max(120),
           phone: z.string().trim().min(6).max(40),
           vehicle: z.string().trim().max(40).optional(),
-          preferredStoreId: z.string().trim().min(1).optional(),
+          preferredStoreId: z.string().trim().min(1),
           notes: z.string().trim().max(240).optional(),
         })
         .parse(req.body)
@@ -720,12 +714,10 @@ authRouter.post(
       if (!idDoc) throw new HttpError(400, 'Upload your national ID / identity document')
       if (!licenseDoc) throw new HttpError(400, 'Upload your driving license')
 
-      if (body.preferredStoreId) {
-        const store = await prisma.store.findFirst({
-          where: { id: body.preferredStoreId, status: 'active' },
-        })
-        if (!store) throw new HttpError(400, 'Preferred pharmacy was not found')
-      }
+      const preferredStore = await prisma.store.findFirst({
+        where: { id: body.preferredStoreId, status: 'active' },
+      })
+      if (!preferredStore) throw new HttpError(400, 'Preferred pharmacy was not found')
 
       const passwordHash = await hashPassword(body.password)
       const user = await prisma.user.create({
@@ -735,14 +727,14 @@ authRouter.post(
           name: body.name,
           phone: body.phone,
           role: 'RIDER',
-          storeId: body.preferredStoreId ?? null,
+          storeId: preferredStore.id,
         },
       })
 
       const rider = await prisma.rider.create({
         data: {
           userId: user.id,
-          storeId: body.preferredStoreId ?? null,
+          storeId: preferredStore.id,
           name: body.name,
           phone: body.phone,
           vehicle: body.vehicle?.trim() || 'Bike',
@@ -761,7 +753,7 @@ authRouter.post(
           title: 'New rider application',
           body: `${rider.name} applied as a rider and uploaded documents for review.`,
           at: 'Just now',
-          page: 'pharmacies',
+          page: 'riders',
         },
       }).catch(() => undefined)
 

@@ -2,28 +2,34 @@ import type { AuthUser } from '../lib/auth.js'
 import { isExpired, parseExpiry } from '../lib/expiry.js'
 import { prisma } from '../lib/prisma.js'
 import { accessibleStoreIds, loadStoreAccess } from './permissions.js'
+import { staffThreadWhere } from './pharmacistChat.js'
+import { ensureInventoryNotices } from './inventoryAlerts.js'
+import { buildCurrencyConfig, formatAppMoney, normalizeCurrencyCode } from './currency.js'
 import { normalizeMobileConfig } from './mobileConfig.js'
 import { money } from './money.js'
 import { DEFAULT_MAX_DELIVERY_DISTANCE_KM, resolveStoreCity } from '../domain/deliveryArea.js'
 
-const TIERS = {
-  Silver: [
-    'Refill reminder 3 days before a dose runs out',
-    'Standard pharmacist chat during store hours',
-    'Free standard delivery over $35',
-  ],
-  Gold: [
-    '1.5 adherence points per filled prescription',
-    'Priority pharmacist chat under 15 minutes',
-    '2 same-day delivery credits each month',
-    'No service fee on refills up to $150',
-  ],
-  Platinum: [
-    '2 points per filled prescription',
-    'Dedicated pharmacist for chronic patients',
-    'Unlimited same-day delivery in Manhattan',
-    'Household profiles for family reminders',
-  ],
+function careTiers(currencyCode: unknown) {
+  const amount = (value: number) => formatAppMoney(value, currencyCode, 0)
+  return {
+    Silver: [
+      'Refill reminder 3 days before a dose runs out',
+      'Standard pharmacist chat during store hours',
+      `Free standard delivery over ${amount(35)}`,
+    ],
+    Gold: [
+      '1.5 adherence points per filled prescription',
+      'Priority pharmacist chat under 15 minutes',
+      '2 same-day delivery credits each month',
+      `No service fee on refills up to ${amount(150)}`,
+    ],
+    Platinum: [
+      '2 points per filled prescription',
+      'Dedicated pharmacist for chronic patients',
+      'Unlimited same-day delivery in Manhattan',
+      'Household profiles for family reminders',
+    ],
+  }
 }
 
 function monthKey(date: Date) {
@@ -59,6 +65,16 @@ export async function buildSnapshot(actor: AuthUser) {
   const storeWhere = allowedIds ? { id: { in: allowedIds.length ? allowedIds : ['__none__'] } } : {}
   const storeFilter = allowedIds ? { storeId: { in: allowedIds.length ? allowedIds : ['__none__'] } } : {}
   const primaryAccess = access[0]
+  const threadWhere = await staffThreadWhere(actor)
+  await ensureInventoryNotices(allowedIds)
+  const noticeWhere = allowedIds
+    ? {
+        OR: [
+          { storeId: { in: allowedIds.length ? allowedIds : ['__none__'] } },
+          { storeId: null },
+        ],
+      }
+    : {}
   const [stores, products, orders, prescriptions, customers, reminders, campaigns, history, threads, notices, payouts, setting, promos, batches] =
     await Promise.all([
       prisma.store.findMany({
@@ -69,7 +85,12 @@ export async function buildSnapshot(actor: AuthUser) {
         },
         orderBy: { name: 'asc' },
       }),
-      prisma.product.findMany({ where: storeFilter, include: { store: true }, orderBy: { name: 'asc' }, take: 200 }),
+      prisma.product.findMany({
+        where: storeFilter,
+        include: { store: true, company: true, categoryRef: true },
+        orderBy: { name: 'asc' },
+        take: 200,
+      }),
       prisma.order.findMany({
         where: storeFilter,
         include: {
@@ -80,6 +101,7 @@ export async function buildSnapshot(actor: AuthUser) {
           charges: true,
           paymentTransaction: true,
           activities: { orderBy: { createdAt: 'asc' } },
+          deliveryProofs: { select: { id: true } },
         },
         orderBy: { createdAt: 'desc' },
         take: 200,
@@ -96,8 +118,11 @@ export async function buildSnapshot(actor: AuthUser) {
       prisma.reminder.findMany({ orderBy: { medicine: 'asc' } }),
       prisma.campaign.findMany(),
       prisma.careEvent.findMany({ orderBy: { createdAt: 'desc' }, take: 20 }),
-      prisma.messageThread.findMany({ include: { customer: true, messages: { orderBy: { createdAt: 'asc' } } } }),
-      prisma.notice.findMany({ orderBy: { createdAt: 'desc' }, take: 20 }),
+      prisma.messageThread.findMany({
+        where: threadWhere,
+        include: { customer: true, store: true, messages: { orderBy: { createdAt: 'asc' } } },
+      }),
+      prisma.notice.findMany({ where: noticeWhere, orderBy: { createdAt: 'desc' }, take: 40 }),
       prisma.payout.findMany({ orderBy: { createdAt: 'desc' }, take: 20 }),
       prisma.setting.findUnique({ where: { id: 'default' } }),
       prisma.promoCode.findMany({ orderBy: { code: 'asc' } }),
@@ -283,6 +308,30 @@ export async function buildSnapshot(actor: AuthUser) {
       cancelReason: order.cancelReason,
       refundReason: order.refundReason,
       refundAmount: money(order.refundAmount),
+      codExpectedAmount:
+        order.codExpectedAmount != null ? money(order.codExpectedAmount) : null,
+      codCollectedAmount:
+        order.codCollectedAmount != null ? money(order.codCollectedAmount) : null,
+      codCollectedAt: order.codCollectedAt?.toISOString() ?? null,
+      codCollectionNote: order.codCollectionNote || '',
+      deliveryVerification: {
+        otpRequired: process.env.DELIVERY_OTP_REQUIRED !== '0',
+        otpVerified: Boolean(order.deliveryOtpVerifiedAt),
+        otpVerifiedAt: order.deliveryOtpVerifiedAt?.toISOString() ?? null,
+        otpPending:
+          Boolean(order.deliveryOtpHash) &&
+          Boolean(order.deliveryOtpExpiresAt) &&
+          !order.deliveryOtpVerifiedAt &&
+          order.deliveryOtpEmailStatus === 'sent',
+        otpExpiresAt: order.deliveryOtpExpiresAt?.toISOString() ?? null,
+        otpSentAt: order.deliveryOtpSentAt?.toISOString() ?? null,
+        arrivedAt: order.deliveryArrivedAt?.toISOString() ?? null,
+        emailStatus: order.deliveryOtpEmailStatus || null,
+        emailSentAt: order.deliveryOtpEmailSentAt?.toISOString() ?? null,
+        emailError: order.deliveryOtpEmailError || null,
+        proofRequired: process.env.DELIVERY_PROOF_REQUIRED === '1',
+        proofCount: order.deliveryProofs?.length ?? 0,
+      },
       createdAt: order.createdAt.toISOString(),
       productSubtotal: money(order.productSubtotal),
       deliveryCharge: money(order.deliveryCharge),
@@ -311,9 +360,13 @@ export async function buildSnapshot(actor: AuthUser) {
       storeName: product.store.name,
       name: product.name,
       brand: product.brand,
+      companyId: product.companyId,
+      companyName: product.company?.name || product.brand,
+      categoryId: product.categoryId,
       genericName: product.genericName,
       strength: product.strength,
       category: product.category,
+      barcode: product.barcode || '',
       price: money(product.price),
       unitLabel: product.unitLabel,
       sku: product.sku,
@@ -343,7 +396,9 @@ export async function buildSnapshot(actor: AuthUser) {
       submittedAt: item.submittedAt.toISOString(),
       updatedAt: item.updatedAt.toISOString(),
       notes: item.notes,
-      imageUrl: item.imageUrl,
+      imageUrl: item.imageUrl
+        ? `/admin/prescriptions/${encodeURIComponent(item.number)}/image`
+        : '',
       imageReadable: item.imageReadable,
       scannedText: item.scannedText,
       detectedDetails:
@@ -388,6 +443,9 @@ export async function buildSnapshot(actor: AuthUser) {
       address: store.address,
       city: resolveStoreCity(store),
       country: store.country || '',
+      deliveryCities: Array.isArray(store.deliveryCities)
+        ? (store.deliveryCities as unknown[]).map((item) => String(item ?? '').trim()).filter(Boolean)
+        : [],
       maxDeliveryDistanceKm: store.maxDeliveryDistanceKm ?? DEFAULT_MAX_DELIVERY_DISTANCE_KM,
       openUntil: store.openUntil,
       weeklyHours: store.weeklyHours,
@@ -435,13 +493,15 @@ export async function buildSnapshot(actor: AuthUser) {
       pointsToNext: setting?.pointsToNext ?? 0,
       nextTier: setting?.nextTier ?? 'Platinum',
       rewardValue: setting?.rewardValue ?? 0,
-      tiers: TIERS,
+      tiers: careTiers(setting?.currency),
       campaigns,
       history: history.map((event) => ({ id: event.id, title: event.title, date: event.dateLabel, points: event.points })),
     },
     threads: threads.map((thread) => ({
       id: thread.id,
       customerId: thread.customerId,
+      storeId: thread.storeId,
+      storeName: thread.store?.name ?? null,
       name: thread.customer.name,
       online: thread.online,
       unread: thread.unread,
@@ -459,6 +519,8 @@ export async function buildSnapshot(actor: AuthUser) {
       at: notice.at,
       read: notice.read,
       page: notice.page,
+      storeId: notice.storeId,
+      kind: notice.kind,
     })),
     settings: {
       storeName: setting?.storeName ?? 'Hera Pharmacy',
@@ -466,8 +528,11 @@ export async function buildSnapshot(actor: AuthUser) {
       lowStockThreshold: setting?.lowStockThreshold ?? 12,
       autoApproveRefills: setting?.autoApproveRefills ?? false,
       showOutOfStock: setting?.showOutOfStock ?? true,
+      currency: normalizeCurrencyCode(setting?.currency),
+      currencyConfig: buildCurrencyConfig(setting?.currency),
     },
-    mobileConfig: normalizeMobileConfig(setting?.mobileConfig),
+    mobileConfig: normalizeMobileConfig(setting?.mobileConfig, setting?.currency),
+    currencyConfig: buildCurrencyConfig(setting?.currency),
     promos: promos.map((promo) => ({
       id: promo.id,
       code: promo.code,

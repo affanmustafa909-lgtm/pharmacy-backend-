@@ -1,3 +1,11 @@
+import {
+  buildCurrencyConfig,
+  normalizeCurrency,
+  normalizeCurrencyCode,
+  type AppCurrency,
+  type CurrencyConfig,
+} from './currency.js'
+
 export type MobileQuickAction = {
   id: string
   label: string
@@ -36,6 +44,10 @@ export type MobileHealthTip = {
 export type MobileConfig = {
   heroLight: string
   heroBold: string
+  /** Legacy symbol token for older app builds. Prefer currencyConfig.code. */
+  currency: AppCurrency
+  currencyCode: 'PKR' | 'USD'
+  currencyConfig: CurrencyConfig
   quickActions: MobileQuickAction[]
   deliveryOptions: MobileDeliveryOption[]
   paymentMethods: MobilePaymentMethod[]
@@ -53,6 +65,9 @@ export type MobileConfig = {
 export const DEFAULT_MOBILE_CONFIG: MobileConfig = {
   heroLight: 'Find Your',
   heroBold: 'Medicines Fast',
+  currency: 'Rs',
+  currencyCode: 'PKR',
+  currencyConfig: buildCurrencyConfig('PKR'),
   quickActions: [
     { id: 'upload', label: 'Upload', icon: 'camera-outline', href: '/scan' },
     { id: 'order', label: 'Order', icon: 'bag-outline', href: '/(tabs)/cart' },
@@ -68,9 +83,8 @@ export const DEFAULT_MOBILE_CONFIG: MobileConfig = {
   ],
   paymentMethods: [
     { id: 'cod', type: 'cod', label: 'Cash on Delivery' },
-    { id: 'debit', type: 'debit_card', label: 'Debit Card', detail: 'TEST MODE' },
-    { id: 'credit', type: 'credit_card', label: 'Credit Card', detail: 'TEST MODE' },
-  ],
+    { id: 'debit', type: 'debit_card', label: 'Debit Card' },
+    { id: 'credit', type: 'credit_card', label: 'Credit Card' },  ],
   aiMessages: [
     {
       id: 'm1',
@@ -125,7 +139,8 @@ function normalizePaymentMethods(raw: unknown): MobilePaymentMethod[] {
       method?.type === 'credit_card' ||
       (method?.type === 'card' && /test/i.test(String(method.detail ?? ''))),
   )
-  // Replace legacy Apple Pay / saved Visa configs with the TEST MODE simulation set.
+
+  // Replace legacy Apple Pay / saved Visa configs with debit + credit + COD.
   if (!list.length || !hasSimCards) {
     return DEFAULT_MOBILE_CONFIG.paymentMethods
   }
@@ -133,8 +148,20 @@ function normalizePaymentMethods(raw: unknown): MobilePaymentMethod[] {
   const cleaned = list
     .filter((method) => method && method.type !== 'apple_pay')
     .map((method) => {
-      if (method.type === 'card') {
-        return { ...method, type: 'debit_card' as const, detail: method.detail || 'TEST MODE' }
+      if (method.type === 'card' && !/test/i.test(String(method.detail ?? ''))) {
+        return {
+          ...method,
+          type: 'debit_card' as const,
+          label: method.label?.trim() || 'Debit Card',
+          detail: undefined,
+        }
+      }
+      if (method.type === 'debit_card' || method.type === 'credit_card') {
+        const detail = method.detail?.trim()
+        return {
+          ...method,
+          detail: detail && !/test\s*mode/i.test(detail) ? detail : undefined,
+        }
       }
       return method
     })
@@ -146,17 +173,34 @@ function normalizePaymentMethods(raw: unknown): MobilePaymentMethod[] {
   const hasDebit = withCod.some((method) => method.type === 'debit_card' || method.id === 'debit')
   const hasCredit = withCod.some((method) => method.type === 'credit_card' || method.id === 'credit')
   const next = [...withCod]
-  if (!hasDebit) next.push({ id: 'debit', type: 'debit_card', label: 'Debit Card', detail: 'TEST MODE' })
-  if (!hasCredit) next.push({ id: 'credit', type: 'credit_card', label: 'Credit Card', detail: 'TEST MODE' })
+
+  if (!hasDebit) next.push({ id: 'debit', type: 'debit_card', label: 'Debit Card' })
+  if (!hasCredit) next.push({ id: 'credit', type: 'credit_card', label: 'Credit Card' })
   return next
 }
 
-export function normalizeMobileConfig(raw: unknown): MobileConfig {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return DEFAULT_MOBILE_CONFIG
-  const value = raw as Partial<MobileConfig>
+export function normalizeMobileConfig(raw: unknown, currencyOverride?: unknown): MobileConfig {
+  const currencyConfig = buildCurrencyConfig(currencyOverride ?? 'PKR')
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      ...DEFAULT_MOBILE_CONFIG,
+      currency: normalizeCurrency(currencyConfig.code),
+      currencyCode: currencyConfig.code,
+      currencyConfig,
+    }
+  }
+
+  const value = raw as Partial<MobileConfig> & { currency?: unknown; currencyCode?: unknown }
+  const resolved = buildCurrencyConfig(
+    currencyOverride ?? value.currencyCode ?? value.currency ?? currencyConfig.code,
+  )
+
   return {
     heroLight: value.heroLight?.trim() || DEFAULT_MOBILE_CONFIG.heroLight,
     heroBold: value.heroBold?.trim() || DEFAULT_MOBILE_CONFIG.heroBold,
+    currency: normalizeCurrency(resolved.code),
+    currencyCode: normalizeCurrencyCode(resolved.code),
+    currencyConfig: resolved,
     quickActions: Array.isArray(value.quickActions) && value.quickActions.length
       ? value.quickActions
       : DEFAULT_MOBILE_CONFIG.quickActions,

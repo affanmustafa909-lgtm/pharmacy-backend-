@@ -1,0 +1,2 @@
+-- AlterTable
+ALTER TABLE "Rider" ADD COLUMN IF NOT EXISTS "onBreak" BOOLEAN NOT NULL DEFAULT false;

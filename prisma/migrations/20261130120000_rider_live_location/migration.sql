@@ -1,0 +1,4 @@
+-- Additive: live GPS fields for rider delivery tracking
+ALTER TABLE "Rider" ADD COLUMN IF NOT EXISTS "lastLat" DOUBLE PRECISION;
+ALTER TABLE "Rider" ADD COLUMN IF NOT EXISTS "lastLng" DOUBLE PRECISION;
+ALTER TABLE "Rider" ADD COLUMN IF NOT EXISTS "lastLocationAt" TIMESTAMP(3);

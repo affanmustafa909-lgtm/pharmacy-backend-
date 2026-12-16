@@ -1,7 +1,7 @@
-import type { ChargeRule, Prisma } from '@prisma/client'
+﻿import type { ChargeRule, Prisma } from '@prisma/client'
 import { calculateCharges, DeliveryRuleConfigurationError, type ChargeRuleInput } from '../domain/charges.js'
 import { getStoreOrderEligibility } from '../domain/storeAvailability.js'
-import { DEFAULT_MAX_DELIVERY_DISTANCE_KM, ENFORCE_OUT_OF_CITY_BLOCK, validateDeliveryCity } from '../domain/deliveryArea.js'
+import { DEFAULT_MAX_DELIVERY_DISTANCE_KM, validateDeliveryCity } from '../domain/deliveryArea.js'
 import { isExpired } from '../lib/expiry.js'
 import { HttpError } from '../lib/http.js'
 import { isWithinPakistan } from '../lib/pakistanBoundary.js'
@@ -17,11 +17,34 @@ import { getDeliveryDistanceKm } from './distance.js'
 import { getDeliveryEtaMinutes } from '../domain/deliveryEta.js'
 import { formatAddressLine as formatCustomerLine } from './deliveryAddress.js'
 import { geocodeStructuredAddress } from './geocode.js'
+import { codPayload, isCodPaymentLabel } from './cod.js'
 import { dec, money } from './money.js'
-import { attachPaymentToCheckout, claimPaymentForCheckout } from './payments.js'
+import {
+  attachPaymentToCheckout,
+  claimPaymentForCheckout,
+  releasePaymentClaim,
+} from './payments.js'
 import { findAssignedRiderForStore } from './riders.js'
+import { getDeliveryOtpPublicStatus } from './deliveryOtp.js'
+import { formatAppMoney, getActiveCurrencyConfig } from './currency.js'
 
 export type DeliveryType = 'standard' | 'express' | 'pickup'
+
+const ORDER_NUMBER_BASE = 10480
+
+/** Allocate the next RX-* number from the highest existing value (never reuse after deletes). */
+export async function allocateNextOrderNumber(
+  tx: Prisma.TransactionClient | typeof prisma = prisma,
+): Promise<string> {
+  const rows = await tx.$queryRaw<Array<{ max: number | null }>>`
+    SELECT MAX(CAST(SUBSTRING(number FROM 4) AS INTEGER)) AS max
+    FROM "Order"
+    WHERE number ~ '^RX-[0-9]+$'
+  `
+  const max = rows[0]?.max
+  const next = Math.max(ORDER_NUMBER_BASE, typeof max === 'number' ? max : ORDER_NUMBER_BASE) + 1
+  return `RX-${next}`
+}
 
 export function toRule(rule: ChargeRule): ChargeRuleInput {
   return {
@@ -117,7 +140,7 @@ const store = await prisma.store.findUnique({
       throw new HttpError(400, 'Enter a valid Pakistani mobile number')
     }
 
-    // Show only what the customer entered â€” do not append geocoded state/country
+    // Show only what the customer entered Ã¢â‚¬â€ do not append geocoded state/country
     // (Nominatim often returns local-script names the user never typed).
     resolvedAddressLine =
       formatCustomerLine({
@@ -219,6 +242,7 @@ const store = await prisma.store.findUnique({
       storeCity: store.city,
       storeAddress: store.address,
       storeCountry: store.country,
+      deliveryCities: store.deliveryCities,
       maxDeliveryDistanceKm: store.maxDeliveryDistanceKm,
       customerCity: address.city,
       customerCountry: address.country,
@@ -226,10 +250,11 @@ const store = await prisma.store.findUnique({
       distanceKm: deliveryDistanceKm,
     })
 
-    if (ENFORCE_OUT_OF_CITY_BLOCK && !areaCheck.allowed) {
+    // Always honor Admin deliveryCities / radius for customer checkout.
+    if (!areaCheck.allowed) {
       throw new HttpError(
         400,
-        areaCheck.reason || 'Sorry, we cannot take out-of-city delivery orders.',
+        areaCheck.reason || 'Sorry, delivery is not available for this address.',
         'OUT_OF_CITY',
       )
     }
@@ -349,6 +374,7 @@ export async function placeOrder(input: {
   items: { productId: string; quantity: number }[]
   promoCode?: string
   prescriptionNumber?: string
+  channel?: string
 }) {
   if (input.deliveryType !== 'pickup' && !input.addressLine.trim()) {
     throw new HttpError(400, 'Add a delivery address')
@@ -364,6 +390,14 @@ export async function placeOrder(input: {
   }
   input.customerId = customer.id
   const quoted = await quoteOrder({ ...input, enforceRx: true })
+  const isCardLabel = /debit card|credit card/i.test(input.paymentLabel)
+  if (isCardLabel && !input.paymentTransactionId) {
+    throw new HttpError(
+      400,
+      'Complete card payment before placing this order',
+      'PAYMENT_REQUIRED',
+    )
+  }
   const paymentStatus = input.paymentStatus === 'unpaid' ? 'unpaid' : 'paid'
 
   // Assign an active rider when available; otherwise leave waiting for assignment.
@@ -380,14 +414,14 @@ export async function placeOrder(input: {
       })
       if (updated.count !== 1) throw new HttpError(409, `${line.product.name} just sold out`)
     }
-    const count = await tx.order.count()
-    const number = `RX-${10480 + count + 1}`
+    // Never reuse RX numbers after deletes â€” recycled numbers collide with rider inbox history.
+    const number = await allocateNextOrderNumber(tx)
     for (const line of quoted.lines) {
       const existingMove = await tx.stockMovement.findFirst({
         where: { orderNumber: number, productId: line.product.id, reason: 'order_fulfillment' },
       })
       if (existingMove) continue
-      // Leave userId null for customer checkout Ã¢â‚¬â€ stock log is system/order driven, not a desk staff edit.
+      // Leave userId null for customer checkout ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â stock log is system/order driven, not a desk staff edit.
       await tx.stockMovement.create({
         data: {
           productId: line.product.id,
@@ -412,6 +446,8 @@ export async function placeOrder(input: {
         remaining -= take
       }
     }
+    const isCod = isCodPaymentLabel(input.paymentLabel)
+    const orderTotal = dec(quoted.charges.total)
     const created = await tx.order.create({
       data: {
         number,
@@ -421,8 +457,8 @@ export async function placeOrder(input: {
         paymentTransactionId: input.paymentTransactionId,
         riderId: assignedRider?.id ?? null,
         status: 'placed',
-        paymentStatus,
-        channel: 'Mobile app',
+        paymentStatus: isCod ? 'unpaid' : paymentStatus,
+        channel: input.channel || 'Mobile app',
         deliveryType: input.deliveryType,
         paymentLabel: input.paymentLabel,
         addressLine:
@@ -434,12 +470,13 @@ export async function placeOrder(input: {
         addressJson: input.addressJson,
         deliveryDistanceKm: quoted.deliveryDistanceKm,
         prescriptionNumber: input.prescriptionNumber ?? '',
+        codExpectedAmount: isCod ? orderTotal : null,
         productSubtotal: dec(quoted.charges.productSubtotal),
         deliveryCharge: dec(quoted.charges.deliveryCharge),
         serviceCharge: dec(quoted.charges.serviceCharge),
         bfpCharge: dec(quoted.charges.bfpCharge),
         discount: dec(quoted.charges.discount),
-        total: dec(quoted.charges.total),
+        total: orderTotal,
         items: {
           create: quoted.lines.map((line) => ({
             productId: line.product.id,
@@ -484,21 +521,21 @@ export async function placeOrder(input: {
           ],
         },
       },
-      include: { items: true, charges: true, store: true, rider: true, activities: true },
+      include: { items: true, charges: true, store: true, rider: true, activities: true, customer: true },
     })
 
-    // Pickup orders still surface on the pharmacy desk. Delivery orders notify
-    // only the assigned rider for that pharmacy Ã¢â‚¬â€ not a global broadcast.
-    if (input.deliveryType === 'pickup') {
-      await tx.notice.create({
-        data: {
-          title: 'New pickup order',
-          body: `${created.number} was placed at ${created.store.name}.`,
-          at: 'Just now',
-          page: 'orders',
-        },
-      })
-    }
+    const itemSummary = created.items.map((item) => `${item.name}Ã—${item.quantity}`).join(', ')
+    const customerLabel = created.customer?.name || 'Customer'
+    await tx.notice.create({
+      data: {
+        title: 'Customer App order received',
+        body: `${created.number} from ${customerLabel} at ${created.store.name}: ${itemSummary}. ${input.deliveryType === 'pickup' ? 'Pickup' : 'Delivery'} Â· ${input.paymentLabel}.`,
+        at: 'Just now',
+        page: 'orders',
+        storeId: created.storeId,
+        kind: 'customer_app_order',
+      },
+    })
 
     return created
    }, { maxWait: 10000, timeout: 30000 })
@@ -529,7 +566,7 @@ export async function placeOrder(input: {
       userId: assignedRider.userId,
       type: 'order',
       title: 'New delivery order',
-      body: `${order.number} at ${order.store.name} Ã¢â‚¬â€ confirm, pick up the medicine, then deliver to the customer.`,
+      body: `${order.number} at ${order.store.name} ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â confirm, pick up the medicine, then deliver to the customer.`,
       data: {
         orderNumber: order.number,
         storeId: order.storeId,
@@ -542,10 +579,74 @@ export async function placeOrder(input: {
   return order
 }
 
+export type BuyAgainLine = {
+  sku: string
+  name: string
+  quantity: number
+  productId?: string
+  storeId?: string
+  price?: number
+  previousPrice?: number
+  stock?: number
+  rxRequired?: boolean
+  available: boolean
+  reason: string | null
+}
+
+async function evaluateBuyAgainLine(input: {
+  targetStoreId: string
+  sku: string
+  name: string
+  quantity: number
+  previousUnitPrice: number
+}): Promise<BuyAgainLine> {
+  const product = await prisma.product.findFirst({
+    where: {
+      storeId: input.targetStoreId,
+      sku: input.sku,
+      held: false,
+      onlineSale: true,
+      published: true,
+    },
+  })
+  if (!product) {
+    return {
+      sku: input.sku,
+      name: input.name,
+      quantity: input.quantity,
+      previousPrice: input.previousUnitPrice,
+      available: false,
+      reason: 'Not available at this store',
+    }
+  }
+  const expired = isExpired(product.expiry)
+  const enough = product.stock >= input.quantity
+  let reason: string | null = null
+  if (expired) reason = 'Expired / restricted'
+  else if (product.stock <= 0) reason = 'Out of stock'
+  else if (!enough) reason = 'Not enough stock'
+  else if (product.rxRequired) reason = null
+  return {
+    sku: product.sku,
+    name: product.name,
+    quantity: input.quantity,
+    productId: product.id,
+    storeId: product.storeId,
+    price: money(product.price),
+    previousPrice: input.previousUnitPrice,
+    stock: product.stock,
+    rxRequired: product.rxRequired,
+    available: !expired && enough,
+    reason,
+  }
+}
+
 export async function recheckBuyAgain(input: {
   customerId: string
   orderNumber: string
   storeId?: string
+  /** When set, only recheck this SKU (individual product buy again). */
+  sku?: string
 }) {
   const order = await prisma.order.findFirst({
     where: { number: input.orderNumber, customerId: input.customerId },
@@ -553,44 +654,34 @@ export async function recheckBuyAgain(input: {
   })
   if (!order) throw new HttpError(404, 'Order not found')
   const targetStoreId = input.storeId || order.storeId
-  const lines = []
-  for (const item of order.items) {
-    const product = await prisma.product.findFirst({
-      where: {
-        storeId: targetStoreId,
-        sku: item.sku,
-        held: false,
-        onlineSale: true,
-      },
-      include: { store: true },
-    })
-    if (!product) {
-      lines.push({
+  const targetStore =
+    targetStoreId === order.storeId
+      ? order.store
+      : await prisma.store.findUnique({ where: { id: targetStoreId } })
+  const items = input.sku
+    ? order.items.filter((item) => item.sku === input.sku)
+    : order.items
+  if (input.sku && items.length === 0) {
+    throw new HttpError(404, 'That product was not on this order')
+  }
+  const lines: BuyAgainLine[] = []
+  for (const item of items) {
+    lines.push(
+      await evaluateBuyAgainLine({
+        targetStoreId,
         sku: item.sku,
         name: item.name,
         quantity: item.quantity,
-        available: false,
-        reason: 'Not available at this store',
-      })
-      continue
-    }
-    const expired = isExpired(product.expiry)
-    const enough = product.stock >= item.quantity
-    lines.push({
-      sku: item.sku,
-      name: product.name,
-      quantity: item.quantity,
-      productId: product.id,
-      storeId: product.storeId,
-      price: money(product.price),
-      previousPrice: money(item.unitPrice),
-      stock: product.stock,
-      rxRequired: product.rxRequired,
-      available: !expired && enough,
-      reason: expired ? 'Expired' : enough ? null : 'Not enough stock',
-    })
+        previousUnitPrice: money(item.unitPrice),
+      }),
+    )
   }
-  return { orderNumber: order.number, storeId: targetStoreId, lines }
+  return {
+    orderNumber: order.number,
+    storeId: targetStoreId,
+    storeName: targetStore?.name ?? order.store.name,
+    lines,
+  }
 }
 
 export function mapOrderDetail(order: {
@@ -620,6 +711,26 @@ export function mapOrderDetail(order: {
     cardBrand: string
     paidAt: Date | null
   } | null
+  codExpectedAmount?: Prisma.Decimal | null
+  codCollectedAmount?: Prisma.Decimal | null
+  codCollectedAt?: Date | null
+  codCollectionNote?: string | null
+  deliveryOtpVerifiedAt?: Date | null
+  deliveryOtpExpiresAt?: Date | null
+  deliveryOtpSentAt?: Date | null
+  deliveryOtpAttempts?: number | null
+  deliveryOtpEmailStatus?: string | null
+  deliveryOtpEmailError?: string | null
+  deliveryOtpEmailSentAt?: Date | null
+  deliveryArrivedAt?: Date | null
+  deliveryOtpHash?: string | null
+  deliveredAt?: Date | null
+  deliveryProofs?: Array<{
+    id: string
+    createdAt: Date
+    mimeType?: string
+    byteSize?: number
+  }>
   items: Array<{
     name: string
     sku: string
@@ -673,7 +784,8 @@ export function mapOrderDetail(order: {
   return {
     id: order.number,
     status: order.status,
-    paymentStatus: order.paymentStatus ?? 'paid',
+    paymentStatus:
+      order.paymentStatus ?? (isCodPaymentLabel(order.paymentLabel) ? 'unpaid' : 'paid'),
     checkoutGroupId: order.checkoutGroupId ?? null,
     total: money(order.total),
     discount: money(order.discount),
@@ -684,6 +796,19 @@ export function mapOrderDetail(order: {
     cardLast4: order.paymentTransaction?.cardLast4 || null,
     cardBrand: order.paymentTransaction?.cardBrand || null,
     paidAt: order.paymentTransaction?.paidAt?.toISOString() ?? null,
+    cod: codPayload(order),
+    deliveryVerification: {
+      ...getDeliveryOtpPublicStatus(order),
+      proofRequired: process.env.DELIVERY_PROOF_REQUIRED === '1',
+      proofCount: order.deliveryProofs?.length ?? 0,
+      deliveredAt: order.deliveredAt?.toISOString() ?? null,
+    },
+    deliveryProofs: (order.deliveryProofs ?? []).map((proof) => ({
+      id: proof.id,
+      createdAt: proof.createdAt.toISOString(),
+      mimeType: proof.mimeType || 'image/jpeg',
+      byteSize: proof.byteSize ?? 0,
+    })),
     addressLine: order.addressLine,
     recipientName: String(order.recipientName ?? '').trim() || null,
     recipientPhone: String(order.recipientPhone ?? '').trim() || null,
@@ -783,25 +908,28 @@ export function mapOrderDetail(order: {
   }
 }
 
-function storeSectionHtml(detail: ReturnType<typeof mapOrderDetail>) {
+function storeSectionHtml(detail: ReturnType<typeof mapOrderDetail>, currencyCode: string) {
+  const fmt = (value: number) => formatAppMoney(value, currencyCode)
   const rows = detail.items
     .map(
       (item) =>
-        `<tr><td>${item.name}</td><td>${item.quantity}</td><td>$${item.unitPrice.toFixed(2)}</td><td>$${item.lineTotal.toFixed(2)}</td></tr>`,
+        `<tr><td>${item.name}</td><td>${item.quantity}</td><td>${fmt(item.unitPrice)}</td><td>${fmt(item.lineTotal)}</td></tr>`,
     )
     .join('')
   return `<section style="margin:20px 0;padding-bottom:16px;border-bottom:1px solid #e5e5e5">
   <h2 style="margin:0 0 6px;font-size:18px">${detail.storeName}</h2>
   <p class="muted" style="margin:0 0 8px">${detail.id} Â· ${detail.storeAddress}</p>
   <table><thead><tr><th>Product</th><th>Qty</th><th>Price</th><th>Total</th></tr></thead><tbody>${rows}</tbody></table>
-  <p>Products: $${detail.productSubtotal.toFixed(2)}<br/>Delivery: $${detail.deliveryCharge.toFixed(2)}<br/>Service: $${detail.serviceCharge.toFixed(2)}<br/>BFP: $${detail.bfpCharge.toFixed(2)}<br/>Discount: $${detail.discount.toFixed(2)}<br/><strong>Store total: $${detail.total.toFixed(2)}</strong></p>
+  <p>Products: ${fmt(detail.productSubtotal)}<br/>Delivery: ${fmt(detail.deliveryCharge)}<br/>Service: ${fmt(detail.serviceCharge)}<br/>BFP: ${fmt(detail.bfpCharge)}<br/>Discount: ${fmt(detail.discount)}<br/><strong>Store total: ${fmt(detail.total)}</strong></p>
   </section>`
 }
 
-export function receiptHtml(
+export async function receiptHtml(
   detail: ReturnType<typeof mapOrderDetail>,
   related: Array<ReturnType<typeof mapOrderDetail>> = [],
 ) {
+  const currency = await getActiveCurrencyConfig()
+  const fmt = (value: number) => formatAppMoney(value, currency.code)
   const stores = [detail, ...related.filter((row) => row.id !== detail.id)]
   const combinedTotal = Math.round(stores.reduce((sum, row) => sum + row.total, 0) * 100) / 100
   const splitNote =
@@ -843,8 +971,8 @@ export function receiptHtml(
       <div class="muted" style="margin-top:4px">${detail.addressLine || 'Store pickup'}</div>
     </div>
     ${splitNote}
-    ${stores.map(storeSectionHtml).join('')}
-    <div class="grand"><span class="muted" style="color:rgba(255,255,255,.75)">Final total</span><strong>$${combinedTotal.toFixed(2)}</strong></div>
+    ${stores.map((row) => storeSectionHtml(row, currency.code)).join('')}
+    <div class="grand"><span class="muted" style="color:rgba(255,255,255,.75)">Final total</span><strong>${fmt(combinedTotal)}</strong></div>
     <p class="thanks">Thank you for choosing Hera</p>
   </div></body></html>`
 }
@@ -1074,6 +1202,9 @@ export async function placeMultiStoreCheckout(input: {
     // Leave a successful simulated payment reusable when no orders were created.
     if (orders.length === 0) {
       await prisma.checkoutGroup.delete({ where: { id: group.id } }).catch(() => undefined)
+      if (paymentTransactionId) {
+        await releasePaymentClaim(paymentTransactionId).catch(() => undefined)
+      }
     }
     throw error
   }
@@ -1100,5 +1231,6 @@ export async function placeMultiStoreCheckout(input: {
 }
 
 export type Tx = Prisma.TransactionClient
+
 
 

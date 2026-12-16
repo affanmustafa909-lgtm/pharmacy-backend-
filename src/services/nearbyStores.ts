@@ -266,10 +266,6 @@ export async function findNearbyStores(input: {
 
       const maxKm = Math.min(configuredMaxKm, DEFAULT_MAX_DELIVERY_DISTANCE_KM)
 
-      if (deliveryType !== 'pickup' && (distanceKm == null || distanceKm > maxKm)) {
-        return null
-      }
-
       const geoCovers = distanceKm != null && distanceKm <= maxKm
 
       const explicitTextCovers = store.deliveryOptions.some(
@@ -280,28 +276,34 @@ export async function findNearbyStores(input: {
           storeCoversArea(option.deliveryArea, { ...address, line }),
       )
 
-      const openEndedTextCovers =
-        store.deliveryOptions.some(
-          (option) =>
-            option.available && option.type !== 'pickup' && isOpenEndedArea(option.deliveryArea),
-        ) ||
-        (store.deliveryOptions.length === 0 && storeCoversArea('all', { ...address, line }))
+      // Admin-configured cities are explicit coverage, including cities beyond local radius.
+      const configuredDeliveryCities = Array.isArray(store.deliveryCities)
+        ? store.deliveryCities
+            .filter((city): city is string => typeof city === 'string')
+            .join(',')
+        : ''
+      const storeCitiesCover = storeCoversArea(configuredDeliveryCities, { ...address, line })
+
+      // Only explicit nationwide settings count as open-ended coverage.
+      const openEndedTextCovers = store.deliveryOptions.some(
+        (option) =>
+          option.available &&
+          option.type !== 'pickup' &&
+          ['all', 'nationwide', 'nationwide pakistan', 'pakistan'].includes(
+            String(option.deliveryArea ?? '').trim().toLowerCase(),
+          ),
+      )
 
       let covers = false
       if (deliveryType === 'pickup') {
         covers = true
       } else if (hasCustomerGeo && hasStoreGeo) {
-        // Prefer pin distance; still allow a clear named delivery-area match
-        // (e.g. "Karachi") when the pin is slightly off or from a rough map seed.
-        covers = geoCovers || explicitTextCovers
+        covers = geoCovers || explicitTextCovers || storeCitiesCover
       } else if (hasCustomerGeo && !hasStoreGeo) {
-        // No store pin: named zones only â€” not open-ended "Local delivery area"
-        // (that would make every address worldwide).
-        covers = explicitTextCovers
+        covers = explicitTextCovers || storeCitiesCover
       } else {
-        covers = explicitTextCovers || openEndedTextCovers
+        covers = explicitTextCovers || storeCitiesCover || openEndedTextCovers
       }
-
       if (!covers) return null
 
       const eligibility = getStoreOrderEligibility(store)
@@ -405,4 +407,3 @@ export async function findNearbyStores(input: {
     message,
   }
 }
-

@@ -1,4 +1,4 @@
-﻿import { Router } from 'express'
+import { Router } from 'express'
 import { z } from 'zod'
 import { HttpError } from '../lib/http.js'
 import { isWithinPakistan } from '../lib/pakistanBoundary.js'
@@ -512,5 +512,4 @@ addressRouter.delete('/:id', async (req, res, next) => {
     next(error)
   }
 })
-
 

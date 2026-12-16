@@ -11,6 +11,9 @@ import {
   deliveryAddressSchema,
   pickupContactSchema,
 } from '../services/deliveryAddress.js'
+import { codPayload } from '../services/cod.js'
+import { getDeliveryOtpPublicStatus } from '../services/deliveryOtp.js'
+import { formatAppMoney, getActiveCurrencyConfig } from '../services/currency.js'
 import { money } from '../services/money.js'
 import { getDeliveryEtaMinutes } from '../domain/deliveryEta.js'
 import { listOrderMessages, postOrderMessage } from '../services/orderMessages.js'
@@ -25,7 +28,8 @@ import {
 } from '../services/orders.js'
 import { mapOrderTrackingPayload } from '../services/orderTracking.js'
 import { findNearbyStores } from '../services/nearbyStores.js'
-import { claimPaymentForCheckout } from '../services/payments.js'
+import { claimPaymentForCheckout, releasePaymentClaim } from '../services/payments.js'
+import { locationFreshness } from '../services/locationFreshness.js'
 
 const itemsSchema = z
   .array(z.object({ productId: z.string().min(1), quantity: z.number().int().positive() }))
@@ -207,12 +211,12 @@ customerOrderRouter.post('/checkout', async (req, res, next) => {
       const address = assertDeliveryAddress(
         deliveryAddressSchema.parse(raw),
       )
-
       recipientName = address.recipientName
       recipientPhone = address.phone
       addressLine = address.line
       addressJson = address
     }
+
     const result = await placeMultiStoreCheckout({
       customerId: req.user!.id,
       customerEmail: req.user!.email,
@@ -288,6 +292,14 @@ customerOrderRouter.post('/', async (req, res, next) => {
     let paymentTransactionId = body.paymentTransactionId
     let transactionId: string | null = null
 
+    const needsCardPayment = /debit card|credit card/i.test(body.paymentLabel)
+    if (needsCardPayment && !paymentTransactionId) {
+      throw new HttpError(
+        400,
+        'Complete card payment before placing this order',
+        'PAYMENT_REQUIRED',
+      )
+    }
     if (paymentTransactionId) {
       const quoted = await quoteOrder({
         ...body,
@@ -306,14 +318,22 @@ customerOrderRouter.post('/', async (req, res, next) => {
       transactionId = claimed.txn.transactionId
     }
 
-    const order = await placeOrder({
-      ...body,
-      paymentLabel,
-      paymentStatus,
-      paymentTransactionId,
-      customerId: req.user!.id,
-      customerEmail: req.user!.email,
-    })
+    let order
+    try {
+      order = await placeOrder({
+        ...body,
+        paymentLabel,
+        paymentStatus,
+        paymentTransactionId,
+        customerId: req.user!.id,
+        customerEmail: req.user!.email,
+      })
+    } catch (error) {
+      if (paymentTransactionId) {
+        await releasePaymentClaim(paymentTransactionId).catch(() => undefined)
+      }
+      throw error
+    }
 
     if (paymentTransactionId) {
       await prisma.paymentTransaction.update({
@@ -469,12 +489,15 @@ customerOrderRouter.post('/buy-again', async (req, res, next) => {
       .object({
         orderNumber: z.string().min(1),
         storeId: z.string().optional(),
+        /** Optional SKU for individual product buy-again from an order. */
+        sku: z.string().trim().min(1).optional(),
       })
       .parse(req.body)
     const result = await recheckBuyAgain({
       customerId: req.user!.id,
       orderNumber: body.orderNumber,
       storeId: body.storeId,
+      sku: body.sku,
     })
     res.json(result)
   } catch (error) {
@@ -501,6 +524,85 @@ customerOrderRouter.get('/:number/messages', async (req, res, next) => {
   }
 })
 
+/** Live rider GPS for the customer tracking screen. */
+customerOrderRouter.get('/:number/tracking', async (req, res, next) => {
+  try {
+    const order = await prisma.order.findFirst({
+      where: { number: req.params.number, customerId: req.user!.id },
+      include: {
+        rider: { include: { user: { select: { profilePhoto: true } } } },
+        store: { select: { id: true, name: true, mapLat: true, mapLng: true, address: true } },
+        activities: {
+          orderBy: { createdAt: 'asc' },
+          take: 40,
+          select: { id: true, label: true, detail: true, createdAt: true },
+        },
+        deliveryProofs: { select: { id: true } },
+      },
+    })
+    if (!order) throw new HttpError(404, 'Order not found')
+
+    const recordedAt = order.rider?.lastLocationAt ?? null
+    const freshest = locationFreshness({
+      latitude: order.rider?.lastLat,
+      longitude: order.rider?.lastLng,
+      recordedAt,
+    })
+
+    res.json({
+      orderNumber: order.number,
+      status: order.status,
+      deliveryType: order.deliveryType,
+      paymentLabel: order.paymentLabel,
+      paymentStatus: order.paymentStatus,
+      addressLine: order.addressLine,
+      recipientName: order.recipientName || null,
+      recipientPhone: order.recipientPhone || null,
+      createdAt: order.createdAt.toISOString(),
+      deliveredAt: order.deliveredAt?.toISOString() ?? null,
+      assignmentStatus: order.riderId ? 'assigned' : 'unassigned',
+      activities: order.activities.map((row) => ({
+        id: row.id,
+        label: row.label,
+        detail: row.detail || '',
+        at: row.createdAt.toISOString(),
+      })),
+      // Keep customer tracking in sync with rider Accept → Pickup → OTP → POD → COD.
+      cod: codPayload(order),
+      deliveryVerification: {
+        ...getDeliveryOtpPublicStatus(order),
+        proofRequired: process.env.DELIVERY_PROOF_REQUIRED === '1',
+        proofCount: order.deliveryProofs.length,
+        deliveredAt: order.deliveredAt?.toISOString() ?? null,
+      },
+      rider: order.rider
+        ? {
+            id: order.rider.id,
+            name: order.rider.name,
+            phone: order.rider.phone,
+            vehicle: order.rider.vehicle,
+            profilePhoto: order.rider.user?.profilePhoto || null,
+            latitude: freshest.hasCoords ? order.rider.lastLat : null,
+            longitude: freshest.hasCoords ? order.rider.lastLng : null,
+            recordedAt: recordedAt?.toISOString() ?? null,
+            stale: freshest.stale,
+            freshness: freshest.freshness,
+            ageMs: freshest.ageMs,
+          }
+        : null,
+      store: {
+        id: order.store.id,
+        name: order.store.name,
+        address: order.store.address,
+        latitude: order.store.mapLat,
+        longitude: order.store.mapLng,
+      },
+    })
+  } catch (error) {
+    next(error)
+  }
+})
+
 customerOrderRouter.post('/:number/messages', async (req, res, next) => {
   try {
     const body = z.object({ body: z.string().trim().min(1).max(500) }).parse(req.body)
@@ -511,6 +613,10 @@ customerOrderRouter.post('/:number/messages', async (req, res, next) => {
     if (!order) throw new HttpError(404, 'Order not found')
     if (!order.riderId) {
       throw new HttpError(409, 'A rider is not assigned to this order yet')
+    }
+    // Keep chat open through pickup / en-route; only close after delivery or cancel.
+    if (['delivered', 'cancelled'].includes(order.status)) {
+      throw new HttpError(409, 'Chat is closed for completed or cancelled orders')
     }
     const message = await postOrderMessage({
       orderId: order.id,
@@ -549,7 +655,9 @@ customerOrderRouter.get('/:number/receipt', async (req, res, next) => {
       })
       related = siblings.map(mapOrderDetail)
     }
-    const html = receiptHtml(detail, related)
+    const html = await receiptHtml(detail, related)
+    const currency = await getActiveCurrencyConfig()
+    const fmt = (value: number) => formatAppMoney(value, currency.code)
     const format = String(req.query.format ?? 'json')
     if (format === 'html') {
       res.type('html').send(html)
@@ -565,11 +673,11 @@ customerOrderRouter.get('/:number/receipt', async (req, res, next) => {
         `Hera Pharmacy receipt`,
         ...all.flatMap((row) => [
           `${row.id} · ${row.storeName}`,
-          ...row.items.map((item) => `  ${item.name} ×${item.quantity} · $${item.lineTotal.toFixed(2)}`),
-          `  Products $${row.productSubtotal.toFixed(2)} · Delivery $${row.deliveryCharge.toFixed(2)} · Service $${row.serviceCharge.toFixed(2)} · BFP $${row.bfpCharge.toFixed(2)}`,
-          `  Store total $${row.total.toFixed(2)} · Payment ${row.paymentStatus}`,
+          ...row.items.map((item) => `  ${item.name} x${item.quantity} - ${fmt(item.lineTotal)}`),
+          `  Products ${fmt(row.productSubtotal)} - Delivery ${fmt(row.deliveryCharge)} - Service ${fmt(row.serviceCharge)} - BFP ${fmt(row.bfpCharge)}`,
+          `  Store total ${fmt(row.total)} - Payment ${row.paymentStatus}`,
         ]),
-        `Final total $${all.reduce((sum, row) => sum + row.total, 0).toFixed(2)}`,
+        `Final total ${fmt(all.reduce((sum, row) => sum + row.total, 0))}`,
       ].join('\n'),
     })
   } catch (error) {

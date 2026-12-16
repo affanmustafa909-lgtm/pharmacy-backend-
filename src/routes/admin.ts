@@ -1,4 +1,4 @@
-
+﻿
 import { Router } from 'express'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -6,13 +6,28 @@ import multer from 'multer'
 import { z } from 'zod'
 import type { ChargeKind, PercentBase, Prisma } from '@prisma/client'
 import { assertChargeRule } from '../domain/charges.js'
+import { isPakistanCoordinate } from '../domain/pakistanLocation.js'
 import { isExpired, isValidExpiry, normalizeExpiry } from '../lib/expiry.js'
 import { HttpError, pageParams } from '../lib/http.js'
+import { resolveUploadPath, sendPrivateFile } from '../lib/privateUpload.js'
 import { prisma } from '../lib/prisma.js'
 import { requireAuth, requireRole } from '../middleware/auth.js'
 import { dec, money } from '../services/money.js'
+import {
+  getActiveCurrencyConfig,
+  invalidateCurrencyCache,
+  normalizeCurrencyCode,
+  setActiveCurrencyCode,
+} from '../services/currency.js'
 import { normalizeMobileConfig } from '../services/mobileConfig.js'
-import { notifyCustomer } from '../services/notifications.js'
+import { listAdminCodSubmissions, reconcileCodSubmission } from '../services/codCash.js'
+import { assertOtpReadyForDelivery } from '../services/deliveryOtp.js'
+import { assertProofReadyForDelivery, resolveProofFile } from '../services/deliveryProof.js'
+import {
+  notifyCustomer,
+  notifyRiderInbox,
+  revokeActionableRiderOrderNotifications,
+} from '../services/notifications.js'
 import { assertStatusTransition } from '../services/orderStatus.js'
 import {
   accessibleStoreIds,
@@ -22,7 +37,14 @@ import {
   writeAudit,
 } from '../services/permissions.js'
 import { recordStockMovement } from '../services/inventory.js'
+import {
+  assertBarcodeAvailable,
+  ensureCategory,
+  ensureCompany,
+  normalizeBarcode,
+} from '../services/masterData.js'
 import { buildSnapshot } from '../services/snapshot.js'
+import { sendStaffMessage } from '../services/pharmacistChat.js'
 
 const uploadDir = path.resolve('uploads/products')
 fs.mkdirSync(uploadDir, { recursive: true })
@@ -51,6 +73,10 @@ const productInput = z.object({
   genericName: z.string().trim().max(120).optional(),
   strength: z.string().trim().max(40).optional(),
   category: z.string().trim().max(80).optional(),
+  categoryId: z.string().trim().min(1).optional(),
+  companyId: z.string().trim().min(1).optional(),
+  companyName: z.string().trim().max(80).optional(),
+  barcode: z.string().trim().max(64).optional().nullable(),
   price: z.number().min(0),
   unitLabel: z.string().trim().max(80).optional(),
   stock: z.number().int().min(0),
@@ -119,6 +145,31 @@ function zodFail(error: unknown) {
 export const adminRouter = Router()
 adminRouter.use(requireAuth, requireRole('ADMIN', 'STAFF'))
 
+/** Staff/pharmacist reply into a patient MessageThread (admin Messages page). */
+adminRouter.post('/messages/:threadId', async (req, res, next) => {
+  try {
+    const body = z
+      .object({
+        text: z.string().trim().min(1, 'Type a message first').max(1000),
+      })
+      .parse(req.body)
+    const message = await sendStaffMessage({
+      threadId: req.params.threadId,
+      text: body.text,
+      staffName: req.user!.name,
+      actor: req.user!,
+    })
+    await writeAudit({
+      actorId: req.user!.id,
+      action: 'messages.reply',
+      detail: `Replied in thread ${req.params.threadId}`,
+    }).catch(() => undefined)
+    res.status(201).json({ message })
+  } catch (error) {
+    next(zodFail(error))
+  }
+})
+
 adminRouter.get('/snapshot', async (req, res) => {
   res.set('Cache-Control', 'no-store')
   res.json(await buildSnapshot(req.user!))
@@ -131,6 +182,10 @@ adminRouter.get('/products', async (req, res, next) => {
     )
   const q = String(req.query.q ?? '').trim()
   const storeId = String(req.query.storeId ?? '')
+  const categoryId = String(req.query.categoryId ?? '').trim()
+  const companyId = String(req.query.companyId ?? '').trim()
+  const category = String(req.query.category ?? '').trim()
+  const barcode = String(req.query.barcode ?? '').trim()
 
     if (storeId) await assertStoreAccess(req.user!, storeId)
 
@@ -141,11 +196,19 @@ adminRouter.get('/products', async (req, res, next) => {
         ? { storeId: { in: allowed.length ? allowed : ['__none__'] } }
         : {}),
     ...(storeId ? { storeId } : {}),
+    ...(categoryId ? { categoryId } : {}),
+    ...(companyId ? { companyId } : {}),
+    ...(category ? { category: { equals: category, mode: 'insensitive' } } : {}),
+    ...(barcode ? { barcode } : {}),
     ...(q
         ? {
             OR: [
               { name: { contains: q, mode: 'insensitive' } },
               { sku: { contains: q, mode: 'insensitive' } },
+              { brand: { contains: q, mode: 'insensitive' } },
+              { genericName: { contains: q, mode: 'insensitive' } },
+              { category: { contains: q, mode: 'insensitive' } },
+              { barcode: { contains: q, mode: 'insensitive' } },
             ],
           }
       : {}),
@@ -155,7 +218,7 @@ adminRouter.get('/products', async (req, res, next) => {
     prisma.product.count({ where }),
       prisma.product.findMany({
         where,
-        include: { store: true },
+        include: { store: true, categoryRef: true, company: true },
         orderBy: { name: 'asc' },
         skip,
         take: pageSize,
@@ -176,6 +239,10 @@ adminRouter.get('/products', async (req, res, next) => {
         genericName: product.genericName,
         strength: product.strength,
       category: product.category,
+      categoryId: product.categoryId,
+      companyId: product.companyId,
+      companyName: product.company?.name || product.brand,
+      barcode: product.barcode || '',
       price: money(product.price),
       unitLabel: product.unitLabel,
       sku: product.sku,
@@ -200,29 +267,155 @@ adminRouter.get('/products', async (req, res, next) => {
 
 adminRouter.get('/categories', async (req, res, next) => {
   try {
+    const master = await prisma.category.findMany({ orderBy: { name: 'asc' } })
     const allowed = await accessibleStoreIds(req.user!)
-
     const where: Prisma.ProductWhereInput = allowed
       ? { storeId: { in: allowed.length ? allowed : ['__none__'] } }
       : {}
-
     const rows = await prisma.product.findMany({
       where,
       select: { category: true },
       distinct: ['category'],
       orderBy: { category: 'asc' },
     })
-
-  const defaults = ['Medicines', 'Vitamins', 'Supplements', 'Devices']
-
-    const categories = [
+    const defaults = ['Medicines', 'Vitamins', 'Supplements', 'Devices']
+    const names = [
       ...new Set([
         ...defaults,
+        ...master.map((row) => row.name),
         ...rows.map((row) => row.category).filter(Boolean),
       ]),
-    ].sort()
+    ].sort((a, b) => a.localeCompare(b))
+    res.json({
+      categories: names,
+      items: master.length
+        ? master
+        : names.map((name) => ({ id: name, name })),
+    })
+  } catch (error) {
+    next(error)
+  }
+})
 
-  res.json({ categories })
+adminRouter.post('/categories', async (req, res, next) => {
+  try {
+    const body = z.object({ name: z.string().trim().min(1).max(80) }).parse(req.body)
+    const created = await prisma.category.upsert({
+      where: { name: body.name },
+      create: { name: body.name },
+      update: {},
+    })
+    res.status(201).json({ category: created })
+  } catch (error) {
+    next(zodFail(error))
+  }
+})
+
+adminRouter.patch('/categories/:id', async (req, res, next) => {
+  try {
+    const body = z.object({ name: z.string().trim().min(1).max(80) }).parse(req.body)
+    const existing = await prisma.category.findUnique({ where: { id: req.params.id } })
+    if (!existing) throw new HttpError(404, 'Category not found')
+    const updated = await prisma.category.update({
+      where: { id: existing.id },
+      data: { name: body.name },
+    })
+    await prisma.product.updateMany({
+      where: { categoryId: existing.id },
+      data: { category: body.name },
+    })
+    res.json({ category: updated })
+  } catch (error) {
+    next(zodFail(error))
+  }
+})
+
+adminRouter.delete('/categories/:id', async (req, res, next) => {
+  try {
+    const existing = await prisma.category.findUnique({ where: { id: req.params.id } })
+    if (!existing) throw new HttpError(404, 'Category not found')
+    await prisma.product.updateMany({
+      where: { categoryId: existing.id },
+      data: { categoryId: null },
+    })
+    await prisma.category.delete({ where: { id: existing.id } })
+    res.status(204).end()
+  } catch (error) {
+    next(error)
+  }
+})
+
+adminRouter.get('/companies', async (req, res, next) => {
+  try {
+    const q = String(req.query.q ?? '').trim()
+    const items = await prisma.company.findMany({
+      where: q ? { name: { contains: q, mode: 'insensitive' } } : undefined,
+      orderBy: { name: 'asc' },
+    })
+    res.json({ companies: items, items })
+  } catch (error) {
+    next(error)
+  }
+})
+
+adminRouter.post('/companies', async (req, res, next) => {
+  try {
+    const body = z
+      .object({
+        name: z.string().trim().min(1).max(80),
+        code: z.string().trim().max(40).optional(),
+      })
+      .parse(req.body)
+    const created = await prisma.company.upsert({
+      where: { name: body.name },
+      create: { name: body.name, code: body.code || '' },
+      update: { code: body.code || '' },
+    })
+    res.status(201).json({ company: created })
+  } catch (error) {
+    next(zodFail(error))
+  }
+})
+
+adminRouter.patch('/companies/:id', async (req, res, next) => {
+  try {
+    const body = z
+      .object({
+        name: z.string().trim().min(1).max(80).optional(),
+        code: z.string().trim().max(40).optional(),
+      })
+      .parse(req.body)
+    const existing = await prisma.company.findUnique({ where: { id: req.params.id } })
+    if (!existing) throw new HttpError(404, 'Company not found')
+    const updated = await prisma.company.update({
+      where: { id: existing.id },
+      data: {
+        ...(body.name != null ? { name: body.name } : {}),
+        ...(body.code != null ? { code: body.code } : {}),
+      },
+    })
+    if (body.name) {
+      await prisma.product.updateMany({
+        where: { companyId: existing.id },
+        data: { brand: body.name },
+      })
+    }
+    res.json({ company: updated })
+  } catch (error) {
+    next(zodFail(error))
+  }
+})
+
+adminRouter.delete('/companies/:id', async (req, res, next) => {
+  try {
+    const existing = await prisma.company.findUnique({ where: { id: req.params.id } })
+    if (!existing) throw new HttpError(404, 'Company not found')
+    await prisma.product.updateMany({
+      where: { companyId: existing.id },
+      data: { companyId: null },
+    })
+    await prisma.company.delete({ where: { id: existing.id } })
+    res.status(204).end()
   } catch (error) {
     next(error)
   }
@@ -239,15 +432,45 @@ adminRouter.post('/products', async (req, res, next) => {
       body.sku?.trim() ||
       `HER-${body.name.replace(/[^a-zA-Z0-9]/g, '').slice(0, 3).toUpperCase().padEnd(3, 'X')}-${Date.now().toString(36).slice(-4).toUpperCase()}`
 
+    let categoryName = body.category || 'Medicines'
+    let categoryId = body.categoryId || null
+    if (categoryId) {
+      const cat = await prisma.category.findUnique({ where: { id: categoryId } })
+      if (!cat) throw new HttpError(400, 'Category not found')
+      categoryName = cat.name
+    } else {
+      const ensured = await ensureCategory(categoryName)
+      categoryId = ensured?.id ?? null
+      if (ensured) categoryName = ensured.name
+    }
+
+    let companyId = body.companyId || null
+    let brand = body.brand || 'hera.'
+    if (companyId) {
+      const company = await prisma.company.findUnique({ where: { id: companyId } })
+      if (!company) throw new HttpError(400, 'Company not found')
+      brand = company.name
+    } else if (body.companyName || body.brand) {
+      const company = await ensureCompany(body.companyName || body.brand)
+      companyId = company?.id ?? null
+      if (company) brand = company.name
+    }
+
+    const barcode = await normalizeBarcode(body.barcode)
+    await assertBarcodeAvailable({ storeId: body.storeId, barcode })
+
     const created = await prisma.product.create({
       data: {
         storeId: body.storeId,
         sku,
+        barcode,
         name: body.name,
-        brand: body.brand || 'hera.',
+        brand,
         genericName: body.genericName || '',
         strength: body.strength || '',
-        category: body.category || 'Medicines',
+        category: categoryName,
+        categoryId,
+        companyId,
         price: dec(body.price),
         unitLabel: body.unitLabel || '1 unit',
         stock: body.stock,
@@ -262,6 +485,32 @@ adminRouter.post('/products', async (req, res, next) => {
         imageUrl: body.imageUrl ?? '',
       },
     })
+
+    // Mirror import: seed a sellable batch so the mobile catalog stock matches portal stock.
+    if (body.stock > 0) {
+      const batchNumber = body.batch?.trim() || `NEW-${Date.now().toString(36).toUpperCase()}`
+      const expiry = body.expiry ?? '12/27'
+      await prisma.inventoryBatch.create({
+        data: {
+          productId: created.id,
+          storeId: body.storeId,
+          batchNumber,
+          quantity: body.stock,
+          expiry,
+        },
+      })
+      await prisma.stockMovement.create({
+        data: {
+          productId: created.id,
+          storeId: body.storeId,
+          quantity: body.stock,
+          reason: 'restock',
+          note: 'Initial stock on create',
+          userId: req.user!.id,
+        },
+      })
+    }
+
     await writeAudit({
       actorId: req.user!.id,
       storeId: body.storeId,
@@ -306,6 +555,7 @@ adminRouter.patch('/products/:id', async (req, res, next) => {
     track('category', existing.category, patch.category)
     track('unitLabel', existing.unitLabel, patch.unitLabel)
     track('sku', existing.sku, patch.sku)
+    track('barcode', existing.barcode || '', patch.barcode ?? undefined)
     track('batch', existing.batch, patch.batch)
     track('expiry', existing.expiry, patchExpiry)
     track('rxRequired', existing.rxRequired, patch.rxRequired)
@@ -315,15 +565,54 @@ adminRouter.patch('/products/:id', async (req, res, next) => {
     track('storeId', existing.storeId, patch.storeId)
     const oldPrice = money(existing.price)
 
+    let nextCategory = patch.category
+    let nextCategoryId = patch.categoryId
+    if (patch.categoryId) {
+      const cat = await prisma.category.findUnique({ where: { id: patch.categoryId } })
+      if (!cat) throw new HttpError(400, 'Category not found')
+      nextCategory = cat.name
+      nextCategoryId = cat.id
+    } else if (patch.category != null) {
+      const ensured = await ensureCategory(patch.category)
+      nextCategoryId = ensured?.id
+      nextCategory = ensured?.name ?? patch.category
+    }
+
+    let nextBrand = patch.brand
+    let nextCompanyId = patch.companyId
+    if (patch.companyId) {
+      const company = await prisma.company.findUnique({ where: { id: patch.companyId } })
+      if (!company) throw new HttpError(400, 'Company not found')
+      nextBrand = company.name
+      nextCompanyId = company.id
+    } else if (patch.companyName != null || patch.brand != null) {
+      const company = await ensureCompany(patch.companyName || patch.brand)
+      nextCompanyId = company?.id
+      if (company) nextBrand = company.name
+    }
+
+    const nextBarcode =
+      patch.barcode !== undefined ? await normalizeBarcode(patch.barcode) : undefined
+    if (nextBarcode !== undefined) {
+      await assertBarcodeAvailable({
+        storeId: patch.storeId || existing.storeId,
+        barcode: nextBarcode,
+        excludeProductId: existing.id,
+      })
+    }
+
     await prisma.product.update({
       where: { id: existing.id },
       data: {
         ...(patch.storeId ? { storeId: patch.storeId } : {}),
         ...(patch.name != null ? { name: patch.name } : {}),
-        ...(patch.brand != null ? { brand: patch.brand } : {}),
+        ...(nextBrand != null ? { brand: nextBrand } : {}),
         ...(patch.genericName != null ? { genericName: patch.genericName } : {}),
         ...(patch.strength != null ? { strength: patch.strength } : {}),
-        ...(patch.category != null ? { category: patch.category } : {}),
+        ...(nextCategory != null ? { category: nextCategory } : {}),
+        ...(nextCategoryId !== undefined ? { categoryId: nextCategoryId || null } : {}),
+        ...(nextCompanyId !== undefined ? { companyId: nextCompanyId || null } : {}),
+        ...(nextBarcode !== undefined ? { barcode: nextBarcode } : {}),
         ...(patch.price != null ? { price: dec(patch.price) } : {}),
         ...(patch.unitLabel != null ? { unitLabel: patch.unitLabel } : {}),
         // stock is not written here. A stock edit goes through the stock history below.
@@ -354,7 +643,7 @@ adminRouter.patch('/products/:id', async (req, res, next) => {
         actorId: req.user!.id,
         storeId: existing.storeId,
         action: 'stock.edit',
-        detail: `${existing.name}: stock ${existing.stock} Ã¢â€ â€™ ${patch.stock}`,
+                detail: `${existing.name}: stock ${existing.stock} -> ${patch.stock}`,
         meta: { sku: existing.sku, from: existing.stock, to: patch.stock },
       })
     }
@@ -363,7 +652,7 @@ adminRouter.patch('/products/:id', async (req, res, next) => {
         actorId: req.user!.id,
         storeId: existing.storeId,
         action: 'product.price',
-        detail: `${existing.name}: price ${oldPrice} Ã¢â€ â€™ ${patch.price}`,
+                detail: `${existing.name}: price ${oldPrice} -> ${patch.price}`,
         meta: { sku: existing.sku, from: oldPrice, to: patch.price },
       })
     }
@@ -810,27 +1099,106 @@ adminRouter.delete('/charge-rules/:id', async (req, res, next) => {
   }
 })
 
+const riderDocDir = path.resolve('uploads/riders')
+
+async function mapRidersWithAssignments<
+  T extends {
+    id: string
+    store?: { id: string; name: string } | null
+    user?: { email?: string | null; phone?: string | null } | null
+    idDocumentUrl?: string | null
+    licenseDocumentUrl?: string | null
+    vehicleDocumentUrl?: string | null
+  },
+>(riders: T[]) {
+  const ids = riders.map((rider) => rider.id)
+  const openOrders =
+    ids.length === 0
+      ? []
+      : await prisma.order.findMany({
+          where: {
+            riderId: { in: ids },
+            deliveryType: { not: 'pickup' },
+            status: { in: ['placed', 'preparing', 'out_for_delivery'] },
+          },
+          select: {
+            number: true,
+            status: true,
+            riderId: true,
+            addressLine: true,
+            createdAt: true,
+          },
+          orderBy: { createdAt: 'desc' },
+        })
+
+  const currentByRider = new Map<
+    string,
+    { number: string; status: string; addressLine: string }
+  >()
+  for (const order of openOrders) {
+    if (!order.riderId || currentByRider.has(order.riderId)) continue
+    currentByRider.set(order.riderId, {
+      number: order.number,
+      status: order.status,
+      addressLine: order.addressLine,
+    })
+  }
+
+  return riders.map((rider) => {
+    const current = currentByRider.get(rider.id) ?? null
+    const docBase = `/admin/riders/${encodeURIComponent(rider.id)}/documents`
+    return {
+      ...rider,
+      email: rider.user?.email ?? '',
+      preferredStoreName: rider.store?.name ?? null,
+      storeName: rider.store?.name ?? null,
+      idDocumentUrl: rider.idDocumentUrl ? `${docBase}/id` : '',
+      licenseDocumentUrl: rider.licenseDocumentUrl ? `${docBase}/license` : '',
+      vehicleDocumentUrl: rider.vehicleDocumentUrl ? `${docBase}/vehicle` : '',
+      currentOrderNumber: current?.number ?? null,
+      currentOrderStatus: current?.status ?? null,
+      currentOrderAddress: current?.addressLine ?? null,
+      isDelivering: Boolean(
+        current && (current.status === 'preparing' || current.status === 'out_for_delivery'),
+      ),
+    }
+  })
+}
+
 adminRouter.get('/riders', async (req, res, next) => {
   try {
     const storeId = String(req.query.storeId ?? '')
     const pendingOnly = String(req.query.pending ?? '') === '1'
+    const statusRaw = String(req.query.status ?? '').trim().toLowerCase()
+    const statusFilter =
+      statusRaw === 'pending' || statusRaw === 'approved' || statusRaw === 'rejected' || statusRaw === 'all'
+        ? statusRaw
+        : pendingOnly
+          ? 'pending'
+          : ''
 
-    if (pendingOnly) {
+    /** Application inbox / directory: filter by approval status (optionally scoped to a store). */
+    if (statusFilter) {
+      if (storeId) await assertStoreAccess(req.user!, storeId)
+      const allowed = storeId ? null : await accessibleStoreIds(req.user!)
+
       const riders = await prisma.rider.findMany({
-        where: { approvalStatus: 'pending' },
+        where: {
+          ...(statusFilter === 'all' ? {} : { approvalStatus: statusFilter }),
+          ...(storeId
+            ? { storeId }
+            : allowed
+              ? { storeId: { in: allowed.length ? allowed : ['__none__'] } }
+              : {}),
+        },
         include: {
           store: { select: { id: true, name: true } },
           user: { select: { id: true, email: true, phone: true } },
         },
-        orderBy: { createdAt: 'desc' },
+        orderBy: [{ createdAt: 'desc' }],
       })
-      res.json({
-        riders: riders.map((rider) => ({
-          ...rider,
-          email: rider.user?.email ?? '',
-          preferredStoreName: rider.store?.name ?? null,
-        })),
-      })
+
+      res.json({ riders: await mapRidersWithAssignments(riders) })
       return
     }
 
@@ -840,14 +1208,124 @@ adminRouter.get('/riders', async (req, res, next) => {
 
     const riders = await prisma.rider.findMany({
       where: { storeId },
-      include: { user: { select: { email: true } } },
+      include: {
+        store: { select: { id: true, name: true } },
+        user: { select: { email: true, phone: true } },
+      },
       orderBy: [{ active: 'desc' }, { name: 'asc' }],
     })
 
+    res.json({ riders: await mapRidersWithAssignments(riders) })
+  } catch (error) {
+    next(error)
+  }
+})
+
+adminRouter.get('/riders/:id/documents/:kind', async (req, res, next) => {
+  try {
+    const kind = String(req.params.kind || '').toLowerCase()
+    if (kind !== 'id' && kind !== 'license' && kind !== 'vehicle') {
+      throw new HttpError(404, 'Document not found')
+    }
+    const rider = await prisma.rider.findUnique({ where: { id: req.params.id } })
+    if (!rider) throw new HttpError(404, 'Rider not found')
+    if (rider.storeId) {
+      await assertStoreAccess(req.user!, rider.storeId)
+    } else if (req.user!.role !== 'ADMIN') {
+      throw new HttpError(403, 'Only an admin can view unassigned rider applications')
+    }
+    const stored =
+      kind === 'id'
+        ? rider.idDocumentUrl
+        : kind === 'license'
+          ? rider.licenseDocumentUrl
+          : rider.vehicleDocumentUrl
+    if (!stored) throw new HttpError(404, 'Document not found')
+    const absolute = resolveUploadPath(stored, riderDocDir)
+    sendPrivateFile(res, absolute, `${rider.id}-${kind}`)
+  } catch (error) {
+    next(error)
+  }
+})
+
+adminRouter.get('/riders/:id', async (req, res, next) => {
+  try {
+    const rider = await prisma.rider.findUnique({
+      where: { id: req.params.id },
+      include: {
+        store: { select: { id: true, name: true, address: true } },
+        user: { select: { id: true, email: true, phone: true } },
+      },
+    })
+    if (!rider) throw new HttpError(404, 'Rider not found')
+    if (rider.storeId) {
+      await assertStoreAccess(req.user!, rider.storeId)
+    } else if (req.user!.role !== 'ADMIN') {
+      throw new HttpError(403, 'Only an admin can view unassigned rider applications')
+    }
+
+    const orders = await prisma.order.findMany({
+      where: { riderId: rider.id },
+      orderBy: { createdAt: 'desc' },
+      take: 75,
+      select: {
+        number: true,
+        status: true,
+        total: true,
+        paymentLabel: true,
+        paymentStatus: true,
+        addressLine: true,
+        deliveryType: true,
+        createdAt: true,
+        codExpectedAmount: true,
+        codCollectedAmount: true,
+        codCollectedAt: true,
+        codCollectionNote: true,
+        customer: { select: { name: true, phone: true } },
+        store: { select: { id: true, name: true } },
+        activities: {
+          where: {
+            OR: [
+              { label: { contains: 'reject', mode: 'insensitive' } },
+              { label: { contains: 'assign', mode: 'insensitive' } },
+              { label: { contains: 'deliver', mode: 'insensitive' } },
+              { label: { contains: 'pickup', mode: 'insensitive' } },
+              { label: { contains: 'confirm', mode: 'insensitive' } },
+            ],
+          },
+          orderBy: { createdAt: 'desc' },
+          take: 12,
+          select: { label: true, detail: true, actor: true, createdAt: true },
+        },
+      },
+    })
+
+    const [mapped] = await mapRidersWithAssignments([rider])
     res.json({
-      riders: riders.map((rider) => ({
-        ...rider,
-        email: rider.user?.email ?? '',
+      rider: mapped,
+      orders: orders.map((order) => ({
+        number: order.number,
+        status: order.status,
+        total: money(order.total),
+        paymentLabel: order.paymentLabel,
+        paymentStatus: order.paymentStatus,
+        addressLine: order.addressLine,
+        deliveryType: order.deliveryType,
+        createdAt: order.createdAt.toISOString(),
+        customerName: order.customer.name,
+        customerPhone: order.customer.phone,
+        storeName: order.store.name,
+        storeId: order.store.id,
+        codExpectedAmount: order.codExpectedAmount != null ? money(order.codExpectedAmount) : null,
+        codCollectedAmount: order.codCollectedAmount != null ? money(order.codCollectedAmount) : null,
+        codCollectedAt: order.codCollectedAt?.toISOString() ?? null,
+        codCollectionNote: order.codCollectionNote,
+        activities: order.activities.map((item) => ({
+          label: item.label,
+          detail: item.detail,
+          actor: item.actor,
+          createdAt: item.createdAt.toISOString(),
+        })),
       })),
     })
   } catch (error) {
@@ -901,7 +1379,7 @@ adminRouter.post('/riders/:id/approve', async (req, res, next) => {
         title: 'Rider approved',
         body: `${updated.name} can now sign in and take orders for the assigned pharmacy.`,
         at: 'Just now',
-        page: 'pharmacies',
+        page: 'riders',
       },
     }).catch(() => undefined)
 
@@ -946,25 +1424,46 @@ adminRouter.post('/riders/:id/reject', async (req, res, next) => {
 
 adminRouter.post('/riders', async (req, res, next) => {
   try {
-    const body = z.object({
+    const body = z
+      .object({
         storeId: z.string().min(1),
         name: z.string().trim().min(1).max(80),
         phone: z.string().trim().max(40).optional(),
         vehicle: z.string().trim().max(40).optional(),
         notes: z.string().trim().max(240).optional(),
         active: z.boolean().optional(),
-      isPrimary: z.boolean().optional(),
-      email: z.string().trim().email().optional(),
-      password: z.string().min(6).max(120).optional(),
-    }).parse(req.body)
+        isPrimary: z.boolean().optional(),
+        email: z.string().trim().email().optional(),
+        password: z.string().min(6).max(120).optional(),
+        /**
+         * When true, rider stays pending until Admin approves (secure workflow).
+         * Default false preserves store-desk create which activates immediately.
+         */
+        requireApproval: z.boolean().optional(),
+      })
+      .parse(req.body)
 
     await assertStoreAccess(req.user!, body.storeId)
 
-    if (body.isPrimary) {
+    const requireApproval = body.requireApproval === true
+    if (requireApproval && (!body.email || !body.password)) {
+      throw new HttpError(400, 'Pending riders need a login email and password (min 6 characters)')
+    }
+
+    if (body.isPrimary && !requireApproval) {
       await prisma.rider.updateMany({
         where: { storeId: body.storeId, isPrimary: true },
         data: { isPrimary: false },
       })
+    }
+
+    const phone = (body.phone ?? '').trim()
+    if (phone) {
+      const phoneTaken = await prisma.rider.findFirst({
+        where: { phone, NOT: { approvalStatus: 'rejected' } },
+        select: { id: true },
+      })
+      if (phoneTaken) throw new HttpError(409, 'That phone number is already linked to a rider')
     }
 
     let userId: string | null = null
@@ -979,7 +1478,7 @@ adminRouter.post('/riders', async (req, res, next) => {
           email,
           passwordHash,
           name: body.name,
-          phone: body.phone ?? '',
+          phone,
           role: 'RIDER',
           storeId: body.storeId,
         },
@@ -992,15 +1491,28 @@ adminRouter.post('/riders', async (req, res, next) => {
         storeId: body.storeId,
         userId,
         name: body.name,
-        phone: body.phone ?? '',
+        phone,
         vehicle: body.vehicle?.trim() || 'Bike',
         notes: body.notes ?? '',
-        active: body.active ?? true,
-        isPrimary: body.isPrimary ?? false,
-        approvalStatus: 'approved',
-        reviewedAt: new Date(),
+        active: requireApproval ? false : (body.active ?? true),
+        isPrimary: requireApproval ? false : (body.isPrimary ?? false),
+        approvalStatus: requireApproval ? 'pending' : 'approved',
+        reviewedAt: requireApproval ? null : new Date(),
       },
     })
+
+    await prisma.notice
+      .create({
+        data: {
+          title: requireApproval ? 'Rider created â€” pending approval' : 'Rider created',
+          body: requireApproval
+            ? `${created.name} was added by admin and waits for approval before delivering.`
+            : `${created.name} was added and approved for the assigned pharmacy.`,
+          at: 'Just now',
+          page: 'riders',
+        },
+      })
+      .catch(() => undefined)
 
     res.status(201).json(created)
   } catch (error) {
@@ -1128,7 +1640,11 @@ adminRouter.post('/orders/:number/status', async (req, res, next) => {
 
     const order = await prisma.order.findUnique({
       where: { number: req.params.number },
-      include: { store: true, items: true },
+      include: {
+        store: true,
+        items: true,
+        deliveryProofs: { select: { id: true } },
+      },
     })
 
     if (!order) throw new HttpError(404, 'Order not found')
@@ -1141,7 +1657,18 @@ adminRouter.post('/orders/:number/status', async (req, res, next) => {
       throw new HttpError(403, 'Your role cannot update orders')
     }
 
+    if (order.status === body.status) {
+      throw new HttpError(409, `Order is already ${body.status.replaceAll('_', ' ')}`, 'STATUS_UNCHANGED')
+    }
+
     assertStatusTransition(order.deliveryType, order.status, body.status)
+
+    // Same delivery-completion gates as the rider deliver path (env-driven).
+    // No undocumented admin bypass â€” incomplete OTP/POD must be completed first.
+    if (body.status === 'delivered' && order.deliveryType !== 'pickup') {
+      assertOtpReadyForDelivery(order)
+      assertProofReadyForDelivery(order.id, order.deliveryProofs.length)
+    }
 
     if (
       body.status === 'cancelled' &&
@@ -1160,10 +1687,13 @@ adminRouter.post('/orders/:number/status', async (req, res, next) => {
       order.paymentStatus === 'unpaid' &&
       (body.status === 'delivered' || body.status === 'collected')
 
-    await prisma.order.update({
-      where: { id: order.id },
+    // Optimistic lock so admin and rider updates cannot silently overwrite each other.
+    // COD payment flip is included in the same locked write (no second update).
+    const locked = await prisma.order.updateMany({
+      where: { id: order.id, status: order.status },
       data: {
         status: body.status,
+        ...(body.status === 'delivered' ? { deliveredAt: new Date() } : {}),
         ...(body.cancelReason != null
           ? { cancelReason: body.cancelReason }
           : {}),
@@ -1178,15 +1708,33 @@ adminRouter.post('/orders/:number/status', async (req, res, next) => {
                 : 'partially_refunded',
             }
           : markCodCollected
-            ? { paymentStatus: 'paid' }
+            ? {
+                paymentStatus: 'paid' as const,
+                // Keep COD wallet ops consistent with the rider deliver path.
+                codCollectedAmount:
+                  order.codCollectedAmount ??
+                  order.codExpectedAmount ??
+                  order.total,
+                codCollectedAt: order.codCollectedAt ?? new Date(),
+                codCollectionNote:
+                  order.codCollectionNote?.trim() ||
+                  'Collected / confirmed by admin on status update',
+              }
             : {}),
       },
     })
+    if (locked.count !== 1) {
+      throw new HttpError(
+        409,
+        'This order was updated elsewhere. Refresh and try again.',
+        'STATUS_CONFLICT',
+      )
+    }
 
     await prisma.orderActivity.create({
       data: {
         orderId: order.id,
-        label: `Status ÃƒÂ¢Ã¢â‚¬Â Ã¢â‚¬â„¢ ${body.status.replaceAll('_', ' ')}`,
+                label: `Status: ${body.status.replaceAll('_', ' ')}`,
         detail: body.cancelReason || body.refundReason || '',
         actor: req.user!.name,
       },
@@ -1253,6 +1801,432 @@ adminRouter.post('/orders/:number/status', async (req, res, next) => {
     res.status(204).end()
   } catch (error) {
     next(zodFail(error))
+  }
+})
+
+/** Manually assign (or reassign) a delivery order to an active approved store rider. */
+adminRouter.post('/orders/:number/assign-rider', async (req, res, next) => {
+  try {
+    const body = z
+      .object({
+        riderId: z.string().trim().min(1),
+      })
+      .parse(req.body)
+
+    const order = await prisma.order.findUnique({
+      where: { number: req.params.number },
+      include: { store: true, rider: true },
+    })
+    if (!order) throw new HttpError(404, 'Order not found')
+
+    if (order.deliveryType === 'pickup') {
+      throw new HttpError(400, 'Pickup orders are not assigned to riders')
+    }
+    // Delivery can still need a rider after pharmacy readiness / pickup stages.
+    const assignableStatuses = [
+      'placed',
+      'preparing',
+      'ready_for_pickup',
+      'collected',
+      'out_for_delivery',
+    ] as const
+    if (!assignableStatuses.includes(order.status as (typeof assignableStatuses)[number])) {
+      throw new HttpError(
+        400,
+        'Only active delivery orders can be assigned a rider',
+      )
+    }
+
+    const access = await assertStoreAccess(req.user!, order.storeId, {
+      roles: ['OWNER', 'STORE_MANAGER', 'ORDER_STAFF'],
+    })
+    if (!canManageOrders(access.deskRole) && req.user!.role !== 'ADMIN') {
+      throw new HttpError(403, 'Your role cannot assign riders to orders')
+    }
+
+    const rider = await prisma.rider.findFirst({
+      where: {
+        id: body.riderId,
+        storeId: order.storeId,
+        active: true,
+        approvalStatus: 'approved',
+      },
+    })
+    if (!rider) {
+      throw new HttpError(400, 'Choose an active approved rider for this pharmacy')
+    }
+    if (order.riderId === rider.id) {
+      throw new HttpError(400, 'This rider is already assigned to the order')
+    }
+
+    const previousRiderId = order.riderId
+    const locked = await prisma.order.updateMany({
+      where: {
+        id: order.id,
+        status: order.status,
+        riderId: previousRiderId,
+      },
+      data: { riderId: rider.id },
+    })
+    if (locked.count !== 1) {
+      throw new HttpError(
+        409,
+        'This order was updated elsewhere. Refresh and try again.',
+        'STATUS_CONFLICT',
+      )
+    }
+
+    await prisma.orderActivity.create({
+      data: {
+        orderId: order.id,
+        label: previousRiderId ? 'Rider reassigned' : 'Rider assigned',
+        detail: rider.name,
+        actor: req.user!.name,
+      },
+    })
+
+    if (previousRiderId && previousRiderId !== rider.id) {
+      await revokeActionableRiderOrderNotifications(previousRiderId, order.number).catch(() => undefined)
+    }
+
+    await notifyRiderInbox({
+      riderId: rider.id,
+      userId: rider.userId,
+      type: 'order',
+      title: previousRiderId ? 'Order reassigned to you' : 'New delivery order',
+      body: `${order.number} at ${order.store.name} â€” confirm, pick up the medicine, then deliver to the customer.`,
+      data: {
+        orderNumber: order.number,
+        storeId: order.storeId,
+        status: order.status,
+        action: 'confirm',
+      },
+    })
+
+    if (previousRiderId && previousRiderId !== rider.id) {
+      const previous = await prisma.rider.findUnique({
+        where: { id: previousRiderId },
+        select: { id: true, userId: true },
+      })
+      if (previous) {
+        await notifyRiderInbox({
+          riderId: previous.id,
+          userId: previous.userId,
+          type: 'order',
+          title: 'Order reassigned',
+          body: `${order.number} was reassigned to another rider.`,
+          data: {
+            orderNumber: order.number,
+            storeId: order.storeId,
+            status: order.status,
+            action: 'reassigned_away',
+          },
+        })
+      }
+    }
+
+    await writeAudit({
+      actorId: req.user!.id,
+      storeId: order.storeId,
+      action: 'order.assign_rider',
+      detail: `Assigned ${rider.name} to ${order.number}`,
+      meta: { riderId: rider.id, previousRiderId },
+    }).catch(() => undefined)
+
+    res.json({
+      number: order.number,
+      status: order.status,
+      riderId: rider.id,
+      riderName: rider.name,
+      previousRiderId,
+    })
+  } catch (error) {
+    next(zodFail(error))
+  }
+})
+
+function parseExceptionDetail(raw: string) {
+  const match = raw.match(/^\[rider:([^\]]+)\]\s*(.*)$/s)
+  if (!match) {
+    return { reportedRiderId: null as string | null, detail: raw }
+  }
+  return { reportedRiderId: match[1], detail: match[2] || raw }
+}
+
+/** Recent delivery exceptions reported by riders (from OrderActivity). */
+adminRouter.get('/delivery-exceptions', async (req, res, next) => {
+  try {
+    const storeId = String(req.query.storeId ?? '').trim()
+    if (storeId) await assertStoreAccess(req.user!, storeId)
+
+    const allowed = storeId ? [storeId] : await accessibleStoreIds(req.user!)
+    // null = platform ADMIN (all stores); empty array = staff with no stores.
+    if (allowed && allowed.length === 0) {
+      res.json({ exceptions: [] })
+      return
+    }
+
+    const activities = await prisma.orderActivity.findMany({
+      where: {
+        label: 'Delivery exception',
+        order: {
+          ...(allowed ? { storeId: { in: allowed } } : {}),
+        },
+      },
+      include: {
+        order: {
+          select: {
+            number: true,
+            status: true,
+            storeId: true,
+            riderId: true,
+            rider: { select: { name: true } },
+            customer: { select: { name: true, phone: true } },
+            addressLine: true,
+            activities: {
+              where: { label: 'Exception acknowledged' },
+              orderBy: { createdAt: 'desc' },
+              take: 1,
+            },
+          },
+        },
+      },
+      orderBy: { createdAt: 'desc' },
+      take: 100,
+    })
+
+    res.json({
+      exceptions: activities.map((row) => {
+        const parsed = parseExceptionDetail(row.detail)
+        const ack = row.order.activities[0]
+        return {
+          id: row.id,
+          orderNumber: row.order.number,
+          orderStatus: row.order.status,
+          storeId: row.order.storeId,
+          riderId: row.order.riderId,
+          reportedRiderId: parsed.reportedRiderId,
+          riderName: row.actor || row.order.rider?.name || 'â€”',
+          customerName: row.order.customer.name,
+          customerPhone: row.order.customer.phone,
+          addressLine: row.order.addressLine,
+          detail: parsed.detail,
+          actor: row.actor,
+          createdAt: row.createdAt.toISOString(),
+          resolution: ack
+            ? {
+                status: 'acknowledged',
+                reason: ack.detail,
+                actor: ack.actor,
+                resolvedAt: ack.createdAt.toISOString(),
+              }
+            : null,
+        }
+      }),
+    })
+  } catch (error) {
+    next(error)
+  }
+})
+
+/**
+ * Acknowledge a delivery exception without changing order status.
+ * Uses OrderActivity (no new table). Does not mark the order delivered.
+ */
+adminRouter.post('/orders/:number/acknowledge-exception', async (req, res, next) => {
+  try {
+    const body = z
+      .object({
+        note: z.string().trim().min(3).max(500),
+        exceptionId: z.string().trim().min(1).optional(),
+      })
+      .parse(req.body)
+
+    const order = await prisma.order.findUnique({
+      where: { number: req.params.number },
+      select: { id: true, number: true, storeId: true, status: true },
+    })
+    if (!order) throw new HttpError(404, 'Order not found')
+
+    const access = await assertStoreAccess(req.user!, order.storeId, {
+      roles: ['OWNER', 'STORE_MANAGER', 'ORDER_STAFF'],
+    })
+    if (!canManageOrders(access.deskRole) && req.user!.role !== 'ADMIN') {
+      throw new HttpError(403, 'Your role cannot resolve delivery exceptions')
+    }
+
+    if (body.exceptionId) {
+      const exception = await prisma.orderActivity.findFirst({
+        where: { id: body.exceptionId, orderId: order.id, label: 'Delivery exception' },
+      })
+      if (!exception) throw new HttpError(404, 'Exception record not found for this order')
+    }
+
+    const activity = await prisma.orderActivity.create({
+      data: {
+        orderId: order.id,
+        label: 'Exception acknowledged',
+        detail: body.exceptionId
+          ? `[exception:${body.exceptionId}] ${body.note}`
+          : body.note,
+        actor: req.user!.name,
+      },
+    })
+
+    await writeAudit({
+      actorId: req.user!.id,
+      storeId: order.storeId,
+      action: 'order.exception_ack',
+      detail: `Acknowledged exception on ${order.number}`,
+      meta: { exceptionId: body.exceptionId ?? null, orderStatus: order.status },
+    }).catch(() => undefined)
+
+    res.json({
+      ok: true,
+      orderNumber: order.number,
+      orderStatus: order.status,
+      resolution: {
+        id: activity.id,
+        status: 'acknowledged',
+        reason: body.note,
+        actor: req.user!.name,
+        resolvedAt: activity.createdAt.toISOString(),
+      },
+    })
+  } catch (error) {
+    next(zodFail(error))
+  }
+})
+
+adminRouter.get('/cod/submissions', async (req, res, next) => {
+  try {
+    const storeId = String(req.query.storeId ?? '').trim()
+    if (storeId) await assertStoreAccess(req.user!, storeId)
+    const allowed = storeId ? [storeId] : await accessibleStoreIds(req.user!)
+    if (allowed && allowed.length === 0) {
+      res.json({ submissions: [] })
+      return
+    }
+    const submissions = await listAdminCodSubmissions(allowed)
+    res.json({ submissions })
+  } catch (error) {
+    next(error)
+  }
+})
+
+adminRouter.post('/cod/submissions/:id/reconcile', async (req, res, next) => {
+  try {
+    const body = z
+      .object({
+        verifiedAmount: z.number().finite().nonnegative(),
+        note: z.string().trim().max(500).optional(),
+        action: z.enum(['reconcile', 'reject']).default('reconcile'),
+      })
+      .parse(req.body)
+
+    const submission = await prisma.codCashSubmission.findUnique({
+      where: { id: req.params.id },
+      select: { storeId: true },
+    })
+    if (!submission) throw new HttpError(404, 'COD submission not found')
+
+    const access = await assertStoreAccess(req.user!, submission.storeId, {
+      roles: ['OWNER', 'STORE_MANAGER'],
+    })
+    if (req.user!.role !== 'ADMIN' && access.deskRole === 'ORDER_STAFF') {
+      throw new HttpError(403, 'Order staff cannot reconcile COD cash')
+    }
+
+    const allowed = await accessibleStoreIds(req.user!)
+    const result = await reconcileCodSubmission({
+      submissionId: req.params.id,
+      adminId: req.user!.id,
+      verifiedAmount: body.verifiedAmount,
+      note: body.note,
+      action: body.action,
+      allowedStoreIds: allowed,
+    })
+
+    await writeAudit({
+      actorId: req.user!.id,
+      storeId: submission.storeId,
+      action: 'cod.reconcile',
+      detail: `${result.reference} Â· ${result.status}`,
+      meta: {
+        submissionId: result.id,
+        discrepancy: result.discrepancy,
+        verifiedAmount: result.amountVerified,
+      },
+    }).catch(() => undefined)
+
+    res.json({ reconciliation: result })
+  } catch (error) {
+    next(zodFail(error))
+  }
+})
+
+adminRouter.get('/orders/:number/delivery-proofs', async (req, res, next) => {
+  try {
+    const order = await prisma.order.findUnique({
+      where: { number: req.params.number },
+      include: {
+        deliveryProofs: {
+          orderBy: { createdAt: 'desc' },
+          include: { rider: { select: { id: true, name: true } } },
+        },
+      },
+    })
+    if (!order) throw new HttpError(404, 'Order not found')
+    await assertStoreAccess(req.user!, order.storeId)
+    res.json({
+      orderNumber: order.number,
+      proofs: order.deliveryProofs.map((proof) => ({
+        id: proof.id,
+        riderId: proof.riderId,
+        riderName: proof.rider.name,
+        mimeType: proof.mimeType,
+        byteSize: proof.byteSize,
+        createdAt: proof.createdAt.toISOString(),
+      })),
+    })
+  } catch (error) {
+    next(error)
+  }
+})
+
+adminRouter.get('/orders/:number/delivery-proofs/:proofId', async (req, res, next) => {
+  try {
+    const order = await prisma.order.findUnique({
+      where: { number: req.params.number },
+      select: { id: true, storeId: true },
+    })
+    if (!order) throw new HttpError(404, 'Order not found')
+    await assertStoreAccess(req.user!, order.storeId)
+    const proof = await prisma.deliveryProof.findFirst({
+      where: { id: req.params.proofId, orderId: order.id },
+    })
+    if (!proof) throw new HttpError(404, 'Proof not found')
+    const fullPath = await resolveProofFile(proof.storageKey)
+    res.setHeader('Cache-Control', 'private, no-store')
+    res.type(proof.mimeType)
+    res.sendFile(fullPath)
+  } catch (error) {
+    next(error)
+  }
+})
+
+adminRouter.get('/prescriptions/:number/image', async (req, res, next) => {
+  try {
+    const item = await prisma.prescription.findUnique({
+      where: { number: req.params.number },
+      select: { number: true, imageUrl: true, storeId: true },
+    })
+    if (!item?.imageUrl) throw new HttpError(404, 'Prescription image not found')
+    await assertStoreAccess(req.user!, item.storeId)
+    const absolute = resolveUploadPath(item.imageUrl, path.resolve('uploads/prescriptions'))
+    sendPrivateFile(res, absolute, `${item.number}.jpg`)
+  } catch (error) {
+    next(error)
   }
 })
 
@@ -1385,7 +2359,7 @@ adminRouter.post('/prescriptions/:number/decision', async (req, res, next) => {
       actorId: req.user!.id,
       storeId: prescription.storeId,
       action: 'prescription.review',
-      detail: `${updated.number} ÃƒÂ¢Ã¢â‚¬Â Ã¢â‚¬â„¢ ${body.status}`,
+      detail: `${updated.number} ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ ${body.status}`,
       meta: { verifiedCount: enrichedItems.length },
     })
 
@@ -1447,6 +2421,10 @@ adminRouter.post('/pharmacies', async (req, res, next) => {
       weeklyHours: z.record(z.any()).optional(),
       mapLat: z.number().optional(),
       mapLng: z.number().optional(),
+      city: z.string().trim().max(80).optional(),
+      country: z.string().trim().max(80).optional(),
+      deliveryCities: z.array(z.string().trim().min(1).max(80)).max(80).optional(),
+      maxDeliveryDistanceKm: z.number().positive().max(3000).nullable().optional(),
         standardDelivery: z.number().min(0).optional(),
         expressDelivery: z.number().min(0).optional(),
     }).parse(req.body)
@@ -1459,6 +2437,26 @@ adminRouter.post('/pharmacies', async (req, res, next) => {
 
     if (exists) {
       throw new HttpError(400, `Store code ${code} is already in use`)
+    }
+
+    if (body.mapLat != null || body.mapLng != null) {
+      if (
+        body.mapLat == null ||
+        body.mapLng == null ||
+        !isPakistanCoordinate(body.mapLat, body.mapLng)
+      ) {
+        throw new HttpError(
+          400,
+          'Map pin must be inside Pakistan (lat 23.6â€“37.2, lng 60.85â€“77.15), or omitted',
+        )
+      }
+    }
+
+    if (body.country != null) {
+      const country = body.country.trim().toLowerCase()
+      if (country && country !== 'pakistan' && country !== 'pk') {
+        throw new HttpError(400, 'Hera stores must use country Pakistan')
+      }
     }
 
     const status = body.status ?? 'draft'
@@ -1508,6 +2506,9 @@ adminRouter.post('/pharmacies', async (req, res, next) => {
           code,
         name: body.name,
         address: body.address,
+        city: body.city ?? '',
+        country: body.country?.trim() || 'Pakistan',
+        deliveryCities: body.deliveryCities ?? [],
         openUntil: body.openUntil,
         phone: body.phone ?? '',
         pharmacist: body.pharmacist ?? '',
@@ -1521,7 +2522,7 @@ adminRouter.post('/pharmacies', async (req, res, next) => {
           weeklyHours: body.weeklyHours ?? {},
           mapLat: body.mapLat,
           mapLng: body.mapLng,
-          maxDeliveryDistanceKm: 30,
+          maxDeliveryDistanceKm: body.maxDeliveryDistanceKm ?? 30,
         },
       })
 
@@ -1557,9 +2558,8 @@ adminRouter.post('/pharmacies', async (req, res, next) => {
           available: true,
           fee: dec(item.fee),
           etaMinutes: item.eta,
-          deliveryArea: item.type === 'pickup'
-            ? ''
-            : 'Local delivery area',
+          // Empty until Admin configures served cities/areas â€” never imply nationwide.
+          deliveryArea: '',
         })),
       })
 
@@ -1642,7 +2642,7 @@ adminRouter.post('/pharmacies/:id/open', async (req, res, next) => {
     await prisma.store.update({
       where: { id: req.params.id },
       data: isOpen
-        ? { isOpen: true }
+        ? { isOpen: true, acceptingOrders: true }
         : { isOpen: false, acceptingOrders: false },
     })
 
@@ -1664,7 +2664,15 @@ adminRouter.patch('/pharmacies/:id', async (req, res, next) => {
       name: z.string().trim().min(1).max(120).optional(),
       address: z.string().trim().min(5).max(240).optional(),
       openUntil: z.string().trim().min(1).max(40).optional(),
-      phone: z.string().trim().max(40).optional(),
+      phone: z
+        .union([
+          z.literal(''),
+          z.string().trim().regex(
+            /^[+()\d\s-]{7,40}$/,
+            'Enter a valid phone number',
+          ),
+        ])
+        .optional(),
       pharmacist: z.string().trim().max(80).optional(),
       pharmacistUserId: z.string().nullable().optional(),
       managerUserId: z.string().nullable().optional(),
@@ -1678,7 +2686,21 @@ adminRouter.patch('/pharmacies/:id', async (req, res, next) => {
       mapLng: z.number().nullable().optional(),
       city: z.string().trim().max(80).optional(),
       country: z.string().trim().max(80).optional(),
-      maxDeliveryDistanceKm: z.number().positive().max(500).nullable().optional(),
+      maxDeliveryDistanceKm: z.number().positive().max(3000).nullable().optional(),
+      deliveryCities: z.array(z.string().trim().min(1).max(80)).max(80).optional(),
+      deliveryOptions: z
+        .array(
+          z.object({
+            id: z.string().min(1),
+            label: z.string().trim().min(1).max(80).optional(),
+            available: z.boolean().optional(),
+            fee: z.number().min(0).max(100000).optional(),
+            etaMinutes: z.number().int().min(1).max(7 * 24 * 60).optional(),
+            deliveryArea: z.string().trim().max(240).optional(),
+          }),
+        )
+        .max(20)
+        .optional(),
       lowStockThreshold: z.number().int().min(0).optional(),
     }).parse(req.body)
 
@@ -1698,6 +2720,57 @@ adminRouter.patch('/pharmacies/:id', async (req, res, next) => {
             'Only the main owner can publish or archive stores',
           )
         }
+      }
+    }
+
+    const existing = await prisma.store.findUnique({
+      where: { id: req.params.id },
+      select: {
+        id: true,
+        mapLat: true,
+        mapLng: true,
+        city: true,
+        country: true,
+        phone: true,
+        address: true,
+        name: true,
+        deliveryCities: true,
+      },
+    })
+    if (!existing) {
+      throw new HttpError(404, 'Store not found')
+    }
+
+    // Merge with current coords so a one-sided patch cannot wipe the other value.
+    const resolvedLat =
+      body.mapLat !== undefined ? body.mapLat : existing.mapLat
+    const resolvedLng =
+      body.mapLng !== undefined ? body.mapLng : existing.mapLng
+    if (body.mapLat !== undefined || body.mapLng !== undefined) {
+      const hasLat = resolvedLat != null
+      const hasLng = resolvedLng != null
+      if (hasLat !== hasLng) {
+        throw new HttpError(
+          400,
+          'Map latitude and longitude must be provided together, or both cleared',
+        )
+      }
+      if (
+        hasLat &&
+        hasLng &&
+        !isPakistanCoordinate(resolvedLat, resolvedLng)
+      ) {
+        throw new HttpError(
+          400,
+          'Map pin must be inside Pakistan (lat 23.6â€“37.2, lng 60.85â€“77.15), or cleared',
+        )
+      }
+    }
+
+    if (body.country != null) {
+      const country = body.country.trim().toLowerCase()
+      if (country && country !== 'pakistan' && country !== 'pk') {
+        throw new HttpError(400, 'Hera stores must use country Pakistan')
       }
     }
 
@@ -1751,6 +2824,7 @@ adminRouter.patch('/pharmacies/:id', async (req, res, next) => {
         ...(body.holidayHours != null
           ? { holidayHours: body.holidayHours }
           : {}),
+        // Only write coords when the client explicitly sent them.
         ...(body.mapLat !== undefined ? { mapLat: body.mapLat } : {}),
         ...(body.mapLng !== undefined ? { mapLng: body.mapLng } : {}),
         ...(body.city !== undefined ? { city: body.city } : {}),
@@ -1758,11 +2832,38 @@ adminRouter.patch('/pharmacies/:id', async (req, res, next) => {
         ...(body.maxDeliveryDistanceKm !== undefined
           ? { maxDeliveryDistanceKm: body.maxDeliveryDistanceKm }
           : {}),
+        ...(body.deliveryCities !== undefined
+          ? { deliveryCities: body.deliveryCities }
+          : {}),
         ...(body.lowStockThreshold != null
           ? { lowStockThreshold: body.lowStockThreshold }
           : {}),
       },
     })
+
+    if (body.deliveryOptions?.length) {
+      for (const option of body.deliveryOptions) {
+        const existing = await prisma.storeDeliveryOption.findFirst({
+          where: { id: option.id, storeId: req.params.id },
+          select: { id: true },
+        })
+        if (!existing) {
+          throw new HttpError(400, `Delivery option ${option.id} was not found for this store`)
+        }
+        await prisma.storeDeliveryOption.update({
+          where: { id: option.id },
+          data: {
+            ...(option.label != null ? { label: option.label } : {}),
+            ...(option.available != null ? { available: option.available } : {}),
+            ...(option.fee != null ? { fee: dec(option.fee) } : {}),
+            ...(option.etaMinutes != null ? { etaMinutes: option.etaMinutes } : {}),
+            ...(option.deliveryArea !== undefined
+              ? { deliveryArea: option.deliveryArea }
+              : {}),
+          },
+        })
+      }
+    }
 
     if (body.pharmacistUserId) {
       const pharmacist = await prisma.user.findUnique({
@@ -2066,7 +3167,7 @@ adminRouter.get('/mobile-config', async (_req, res) => {
   const setting = await prisma.setting.findUnique({ where: { id: 'default' } })
   const promos = await prisma.promoCode.findMany({ orderBy: { code: 'asc' } })
   res.json({
-    config: normalizeMobileConfig(setting?.mobileConfig),
+    config: normalizeMobileConfig(setting?.mobileConfig, setting?.currency),
     promos: promos.map((promo) => ({
       id: promo.id,
       code: promo.code,
@@ -2091,31 +3192,48 @@ adminRouter.put('/mobile-config', async (req, res, next) => {
 
     const existing = await prisma.setting.findUnique({
       where: { id: 'default' },
-      select: { mobileConfig: true },
+      select: { mobileConfig: true, currency: true },
     })
 
-    const currentConfig = normalizeMobileConfig(existing?.mobileConfig)
+    const currentConfig = normalizeMobileConfig(existing?.mobileConfig, existing?.currency)
     const incoming = body.config as Record<string, unknown>
+    // Currency is owned only by PUT /admin/currency â€” never overwrite it from Mobile App saves.
+    const systemCurrency = normalizeCurrencyCode(existing?.currency)
 
     const incomingTracking =
       incoming.tracking && typeof incoming.tracking === 'object' && !Array.isArray(incoming.tracking)
         ? incoming.tracking as Record<string, unknown>
         : {}
 
-    const mergedConfig = normalizeMobileConfig({
-      ...currentConfig,
-      ...incoming,
-      tracking: {
-        ...currentConfig.tracking,
-        ...incomingTracking,
+    const mergedConfig = normalizeMobileConfig(
+      {
+        ...currentConfig,
+        ...incoming,
+        tracking: {
+          ...currentConfig.tracking,
+          ...incomingTracking,
+        },
       },
-    })
+      systemCurrency,
+    )
+
+    // Keep currency in Setting.currency (single source of truth); strip from stored JSON blob.
+    const mobileConfigJson: Record<string, unknown> = { ...mergedConfig }
+    delete mobileConfigJson.currency
+    delete mobileConfigJson.currencyCode
+    delete mobileConfigJson.currencyConfig
 
     const setting = await prisma.setting.upsert({
       where: { id: 'default' },
-      update: { mobileConfig: mergedConfig as Prisma.InputJsonValue },
-      create: { id: 'default', mobileConfig: mergedConfig as Prisma.InputJsonValue },
-      select: { mobileConfig: true },
+      update: {
+        mobileConfig: mobileConfigJson as Prisma.InputJsonValue,
+      },
+      create: {
+        id: 'default',
+        mobileConfig: mobileConfigJson as Prisma.InputJsonValue,
+        currency: systemCurrency,
+      },
+      select: { mobileConfig: true, currency: true },
     })
 
     await writeAudit({
@@ -2124,7 +3242,7 @@ adminRouter.put('/mobile-config', async (req, res, next) => {
       detail: 'Updated mobile application content',
     })
 
-    res.json({ config: normalizeMobileConfig(setting.mobileConfig) })
+    res.json({ config: normalizeMobileConfig(setting.mobileConfig, setting.currency) })
   } catch (error) {
     next(zodFail(error))
   }
@@ -2292,7 +3410,7 @@ adminRouter.post('/care/redeem', async (req, res, next) => {
       where: { id: 'default' },
       data: { carePoints: { decrement: points }, rewardValue: Math.max(0, setting.rewardValue - 25) },
     })
-    await prisma.careEvent.create({ data: { title: 'Redeemed Ã‚Â· refill reminder batch', dateLabel: 'Today', points: -points } })
+    await prisma.careEvent.create({ data: { title: 'Redeemed - refill reminder batch', dateLabel: 'Today', points: -points } })
     res.status(204).end()
   } catch (error) {
     next(zodFail(error))
@@ -2324,6 +3442,41 @@ adminRouter.post('/notices/read', async (_req, res) => {
   res.status(204).end()
 })
 
+adminRouter.get('/currency', async (_req, res, next) => {
+  try {
+    const currency = await getActiveCurrencyConfig()
+    res.json({ currency })
+  } catch (error) {
+    next(error)
+  }
+})
+
+adminRouter.put('/currency', async (req, res, next) => {
+  try {
+    if (req.user!.role !== 'ADMIN') {
+      throw new HttpError(403, 'Only an administrator can change the system currency')
+    }
+    const body = z
+      .object({
+        currency: z.string().trim().min(1),
+      })
+      .parse(req.body)
+    const currency = await setActiveCurrencyCode(body.currency)
+    await writeAudit({
+      actorId: req.user!.id,
+      action: 'settings.currency_updated',
+      detail: `System currency set to ${currency.code} (${currency.symbol})`,
+    }).catch(() => undefined)
+    res.json({
+      currency,
+      note:
+        'Currency switching updates display formatting system-wide. Stored order and payment amounts are not converted.',
+    })
+  } catch (error) {
+    next(zodFail(error))
+  }
+})
+
 adminRouter.post('/settings', async (req, res, next) => {
   try {
     const patch = z.object({
@@ -2332,11 +3485,74 @@ adminRouter.post('/settings', async (req, res, next) => {
       lowStockThreshold: z.number().int().min(0).optional(),
       autoApproveRefills: z.boolean().optional(),
       showOutOfStock: z.boolean().optional(),
+      currency: z.string().trim().min(1).optional(),
     }).parse(req.body)
-    await prisma.setting.update({ where: { id: 'default' }, data: patch })
+
+    if (patch.currency !== undefined && req.user!.role !== 'ADMIN') {
+      throw new HttpError(403, 'Only an administrator can change the system currency')
+    }
+
+    const { currency: currencyRaw, ...rest } = patch
+    const data = {
+      ...rest,
+      ...(currencyRaw ? { currency: normalizeCurrencyCode(currencyRaw) } : {}),
+    }
+    await prisma.setting.upsert({
+      where: { id: 'default' },
+      update: data,
+      create: { id: 'default', ...data },
+    })
+    if (currencyRaw) invalidateCurrencyCache()
     res.status(204).end()
   } catch (error) {
     next(zodFail(error))
+  }
+})
+
+adminRouter.get('/smtp/status', async (req, res, next) => {
+  try {
+    if (req.user!.role !== 'ADMIN') throw new HttpError(403, 'Only a pharmacy lead can inspect SMTP')
+    const { readSmtpConfig, isSmtpMockMode, smtpConfigured } = await import('../services/mail.js')
+    const config = readSmtpConfig()
+    res.json({
+      configured: smtpConfigured(),
+      mock: isSmtpMockMode(),
+      host: config?.host ?? process.env.SMTP_HOST ?? null,
+      port: config?.port ?? Number(process.env.SMTP_PORT || 587),
+      user: config?.user ?? null,
+      from: config?.from ?? null,
+      // Never return SMTP_PASS.
+    })
+  } catch (error) {
+    next(error)
+  }
+})
+
+adminRouter.post('/smtp/verify', async (req, res, next) => {
+  try {
+    if (req.user!.role !== 'ADMIN') throw new HttpError(403, 'Only a pharmacy lead can verify SMTP')
+    const { verifySmtpConnection } = await import('../services/mail.js')
+    const result = await verifySmtpConnection()
+    res.json(result)
+  } catch (error) {
+    next(error)
+  }
+})
+
+adminRouter.post('/smtp/test-email', async (req, res, next) => {
+  try {
+    if (req.user!.role !== 'ADMIN') throw new HttpError(403, 'Only a pharmacy lead can send SMTP tests')
+    const body = z.object({ to: z.string().email() }).parse(req.body)
+    const { sendAdminTestEmail } = await import('../services/mail.js')
+    const result = await sendAdminTestEmail(body.to)
+    await writeAudit({
+      actorId: req.user!.id,
+      action: 'smtp.test_email',
+      detail: `SMTP test email queued for ${body.to}`,
+    }).catch(() => undefined)
+    res.json(result)
+  } catch (error) {
+    next(error instanceof z.ZodError ? new HttpError(400, 'Enter a valid test email address') : error)
   }
 })
 
@@ -2345,12 +3561,23 @@ adminRouter.post('/payouts', async (req, res, next) => {
     if (req.user!.role !== 'ADMIN') throw new HttpError(403, 'Only a pharmacy lead can record a payout')
     const body = z.object({ amount: z.number().positive(), note: z.string().max(160).optional() }).parse(req.body)
     await prisma.payout.create({ data: { amount: dec(body.amount), note: body.note?.trim() || 'Manual payout' } })
+    const currency = await getActiveCurrencyConfig()
+    const amountLabel =
+      currency.code === 'USD'
+        ? `$${body.amount.toFixed(2)}`
+        : `${currency.symbol} ${body.amount.toLocaleString(currency.locale, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
     await prisma.notice.create({
-      data: { title: 'Payout recorded', body: body.note?.trim() || `$${body.amount.toFixed(2)} marked for settlement.`, at: 'Just now', page: 'reports' },
+      data: {
+        title: 'Payout recorded',
+        body: body.note?.trim() || `${amountLabel} marked for settlement.`,
+        at: 'Just now',
+        page: 'reports',
+      },
     })
     res.status(204).end()
   } catch (error) {
     next(zodFail(error))
   }
 })
+
 

@@ -2,15 +2,25 @@ import type { Product, Store } from '@prisma/client'
 import { isExpired } from '../lib/expiry.js'
 import { money } from './money.js'
 
-export function mapCatalogProduct(product: Product & { store?: Store | null }) {
+export function mapCatalogProduct(
+  product: Product & {
+    store?: Store | null
+    company?: { id: string; name: string } | null
+    categoryRef?: { id: string; name: string } | null
+  },
+) {
   const expired = isExpired(product.expiry)
   return {
     id: product.id,
     storeId: product.storeId,
     storeName: product.store?.name ?? '',
     sku: product.sku,
+    barcode: product.barcode || '',
     name: product.name,
     brand: product.brand,
+    companyId: product.companyId || product.company?.id || null,
+    companyName: product.company?.name || product.brand,
+    categoryId: product.categoryId || product.categoryRef?.id || null,
     genericName: product.genericName,
     strength: product.strength,
     price: money(product.price),

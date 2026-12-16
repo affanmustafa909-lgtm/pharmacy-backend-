@@ -3,11 +3,16 @@ import { HttpError } from '../lib/http.js'
 import { prisma } from '../lib/prisma.js'
 
 export async function findAssignedRiderForStore(storeId: string) {
+  const available = {
+    storeId,
+    active: true,
+    approvalStatus: 'approved' as const,
+    isOnline: true,
+    onBreak: false,
+  }
   const primary = await prisma.rider.findFirst({
     where: {
-      storeId,
-      active: true,
-      approvalStatus: 'approved',
+      ...available,
       isPrimary: true,
     },
     orderBy: { createdAt: 'asc' },
@@ -15,7 +20,7 @@ export async function findAssignedRiderForStore(storeId: string) {
   if (primary) return primary
 
   return prisma.rider.findFirst({
-    where: { storeId, active: true, approvalStatus: 'approved' },
+    where: available,
     orderBy: [{ createdAt: 'asc' }],
   })
 }
@@ -28,16 +33,8 @@ export async function notifyRider(input: {
   body: string
   data?: Prisma.InputJsonValue
 }) {
-  return prisma.riderNotification.create({
-    data: {
-      riderId: input.riderId,
-      userId: input.userId ?? null,
-      type: input.type,
-      title: input.title,
-      body: input.body,
-      data: input.data ?? {},
-    },
-  })
+  const { notifyRiderInbox } = await import('./notifications.js')
+  return notifyRiderInbox(input)
 }
 
 export async function requireRiderForUser(userId: string) {
@@ -72,6 +69,11 @@ export async function loadRiderOrder(orderNumber: string, riderId: string) {
       store: true,
       rider: true,
       customer: { select: { id: true, name: true, phone: true } },
+      deliveryProofs: {
+        select: { id: true, createdAt: true, mimeType: true, byteSize: true },
+        orderBy: { createdAt: 'desc' },
+        take: 20,
+      },
     },
   })
   if (!order) throw new HttpError(404, 'Order not found for this rider')
