@@ -13,7 +13,8 @@
     "test:phase4": "tsx --test src/services/offlineSync.test.ts src/routes/offlineSync.integration.test.ts src/services/medicineSafety.test.ts src/services/scanMatching.test.ts",
     "test:reviews": "tsx --test src/services/storeReviews.test.ts src/routes/reviews.integration.test.ts",
     "test:mob06": "tsx --test src/services/aiAssistant.test.ts src/services/pharmacistChat.test.ts src/routes/pharmacistChat.integration.test.ts",
-    "test:rider": "tsx --test src/services/orderStatus.test.ts src/services/cod.test.ts src/routes/rider.delivery.integration.test.ts src/routes/rider.assignment.integration.test.ts src/routes/rider.reject.cod.integration.test.ts src/routes/cod.otp.pod.integration.test.ts src/routes/delivery.rehearsal.integration.test.ts",
+    "test:rider": "tsx --test src/services/orderStatus.test.ts src/services/cod.test.ts src/services/pickupVerify.test.ts src/routes/rider.delivery.integration.test.ts src/routes/rider.pickup.verify.integration.test.ts src/routes/rider.assignment.integration.test.ts src/routes/rider.reject.cod.integration.test.ts src/routes/cod.otp.pod.integration.test.ts src/routes/delivery.rehearsal.integration.test.ts",
+    "test:pickup-verify": "tsx --test src/services/pickupVerify.test.ts src/routes/rider.pickup.verify.integration.test.ts",
     "db:push": "prisma db push",
     "db:seed": "tsx prisma/seed.ts",
     "db:setup": "prisma db push && tsx prisma/seed.ts"

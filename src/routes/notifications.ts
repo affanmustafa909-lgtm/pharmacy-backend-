@@ -3,6 +3,8 @@ import { z } from 'zod'
 import { HttpError } from '../lib/http.js'
 import { prisma } from '../lib/prisma.js'
 import { requireAuth, requireRole } from '../middleware/auth.js'
+import { getFcmStatus } from '../services/fcm.js'
+import { customerPushStatusNote } from '../services/notifications.js'
 
 export const notificationRouter = Router()
 notificationRouter.use(requireAuth, requireRole('CUSTOMER'))
@@ -83,13 +85,68 @@ notificationRouter.get('/preferences', async (req, res, next) => {
         ),
       },
       push: {
-        customerFcmConfigured: false,
-        note:
-          'Customer push/FCM is not wired in the Customer app. Scanner events use the in-app notification inbox only.',
+        customerFcmConfigured: getFcmStatus().configured,
+        note: customerPushStatusNote(),
       },
     })
   } catch (error) {
     next(error)
+  }
+})
+
+/** Register / refresh an FCM device token for this authenticated customer. */
+notificationRouter.post('/push-token', async (req, res, next) => {
+  try {
+    const body = z
+      .object({
+        token: z.string().trim().min(20).max(4096),
+        platform: z.enum(['android', 'ios']).default('android'),
+      })
+      .parse(req.body)
+
+    const existing = await prisma.customerDeviceToken.findUnique({ where: { token: body.token } })
+    const row = existing
+      ? await prisma.customerDeviceToken.update({
+          where: { token: body.token },
+          data: { customerId: req.user!.id, platform: body.platform },
+        })
+      : await prisma.customerDeviceToken.create({
+          data: {
+            customerId: req.user!.id,
+            token: body.token,
+            platform: body.platform,
+          },
+        })
+
+    res.json({
+      ok: true,
+      id: row.id,
+      platform: row.platform,
+      fcm: getFcmStatus(),
+    })
+  } catch (error) {
+    next(error instanceof z.ZodError ? new HttpError(400, 'Provide a valid FCM device token') : error)
+  }
+})
+
+notificationRouter.delete('/push-token', async (req, res, next) => {
+  try {
+    const body = z
+      .object({
+        token: z.string().trim().min(20).max(4096).optional(),
+      })
+      .parse(req.body ?? {})
+
+    if (body.token) {
+      await prisma.customerDeviceToken.deleteMany({
+        where: { customerId: req.user!.id, token: body.token },
+      })
+    } else {
+      await prisma.customerDeviceToken.deleteMany({ where: { customerId: req.user!.id } })
+    }
+    res.json({ ok: true })
+  } catch (error) {
+    next(error instanceof z.ZodError ? new HttpError(400, 'Check the request') : error)
   }
 })
 

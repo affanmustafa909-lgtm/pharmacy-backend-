@@ -10,6 +10,7 @@ import {
   checkoutAddressInputSchema,
   deliveryAddressSchema,
   pickupContactSchema,
+  resolveCheckoutCoords,
 } from '../services/deliveryAddress.js'
 import { codPayload } from '../services/cod.js'
 import { getDeliveryOtpPublicStatus } from '../services/deliveryOtp.js'
@@ -28,6 +29,7 @@ import {
 import { findNearbyStores } from '../services/nearbyStores.js'
 import { claimPaymentForCheckout, releasePaymentClaim } from '../services/payments.js'
 import { locationFreshness } from '../services/locationFreshness.js'
+import { destinationCoordsFromAddressJson } from '../services/pickupVerify.js'
 
 const itemsSchema = z
   .array(z.object({ productId: z.string().min(1), quantity: z.number().int().positive() }))
@@ -209,8 +211,7 @@ customerOrderRouter.post('/checkout', async (req, res, next) => {
           city: pad(raw.city, cityGuess.length >= 2 ? cityGuess : 'City'),
           landmark: String(raw.landmark ?? '').trim(),
           deliveryInstructions: String(raw.deliveryInstructions ?? '').trim(),
-          lat: typeof raw.lat === 'number' ? raw.lat : null,
-          lng: typeof raw.lng === 'number' ? raw.lng : null,
+          ...resolveCheckoutCoords(raw),
           isDefault: Boolean(raw.isDefault),
         }),
       )
@@ -626,6 +627,15 @@ customerOrderRouter.get('/:number/tracking', async (req, res, next) => {
         latitude: order.store.mapLat,
         longitude: order.store.mapLng,
       },
+      // Real destination coords from checkout addressJson only — never invent.
+      destination: (() => {
+        const coords = destinationCoordsFromAddressJson(order.addressJson)
+        return {
+          latitude: coords.latitude,
+          longitude: coords.longitude,
+          available: coords.latitude != null && coords.longitude != null,
+        }
+      })(),
     })
   } catch (error) {
     next(error)

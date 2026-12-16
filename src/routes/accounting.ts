@@ -37,7 +37,12 @@ async function resolveStoreId(user: AuthUser, rawStoreId?: string): Promise<stri
     return s
   }
   const allowed = await accessibleStoreIds(user)
-  if (allowed && allowed.length > 0) return allowed[0]
+  if (allowed !== null) {
+    if (allowed.length === 0) {
+      throw new HttpError(403, 'No pharmacy branch is assigned to this account')
+    }
+    return allowed[0]
+  }
   const first = await prisma.store.findFirst({ orderBy: { createdAt: 'asc' }, select: { id: true } })
   if (!first) throw new HttpError(404, 'No pharmacy branch found')
   return first.id

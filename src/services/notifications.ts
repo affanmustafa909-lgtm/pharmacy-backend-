@@ -1,6 +1,6 @@
 import type { Prisma } from '@prisma/client'
 import { prisma } from '../lib/prisma.js'
-import { sendRiderPush } from './fcm.js'
+import { getFcmStatus, sendCustomerPush, sendRiderPush } from './fcm.js'
 
 /** Informational only — order is no longer assigned to this rider. */
 const INFORMATIONAL_ORDER_ACTIONS = new Set(['reassigned_away'])
@@ -46,7 +46,10 @@ function prefsAllow(type: string, prefs: NotificationPrefs) {
   return true
 }
 
-/** Customer inbox only — no customer FCM path exists. Keep bodies free of medical detail. */
+/**
+ * Customer inbox + optional FCM (same Firebase Admin creds as rider).
+ * Never put medical detail into push/lock-screen text.
+ */
 export async function notifyCustomer(input: {
   customerId: string
   type: string
@@ -62,7 +65,7 @@ export async function notifyCustomer(input: {
   if (!prefsAllow(input.type, prefs)) {
     return null
   }
-  return prisma.customerNotification.create({
+  const row = await prisma.customerNotification.create({
     data: {
       customerId: input.customerId,
       type: input.type,
@@ -71,6 +74,26 @@ export async function notifyCustomer(input: {
       data: input.data ?? {},
     },
   })
+
+  const dataObject = asDataRecord(input.data)
+  // Best-effort remote push — never fail the primary inbox write.
+  void sendCustomerPush({
+    customerId: input.customerId,
+    notificationId: row.id,
+    title: input.title,
+    body: input.body,
+    data: { ...dataObject, type: input.type },
+  }).catch(() => undefined)
+
+  return row
+}
+
+export function customerPushStatusNote() {
+  const status = getFcmStatus()
+  if (!status.configured) {
+    return 'Customer push uses the same Firebase Admin credentials as Rider. Configure FIREBASE_SERVICE_ACCOUNT_JSON or GOOGLE_APPLICATION_CREDENTIALS, then register a device token from the Customer app.'
+  }
+  return 'Customer FCM token registration is available. Inbox writes still remain the source of truth.'
 }
 
 export async function notifyRiderInbox(input: {

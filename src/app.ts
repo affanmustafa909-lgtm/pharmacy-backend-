@@ -7,6 +7,7 @@ import { errorHandler } from './middleware/error.js'
 import { adminRouter } from './routes/admin.js'
 import { accountingRouter } from './routes/accounting.js'
 import { erpPhase2Router } from './routes/erpPhase2.js'
+import { intelligenceRouter } from './routes/intelligence.js'
 import { khataRouter } from './routes/khata.js'
 import { posRouter } from './routes/pos.js'
 import { authRouter } from './routes/auth.js'
@@ -22,6 +23,8 @@ import { reportRouter } from './routes/reports.js'
 import { reviewsRouter } from './routes/reviews.js'
 import { adminReviewsRouter } from './routes/adminReviews.js'
 import { riderRouter } from './routes/rider.js'
+import { riderDutyRouter } from './routes/riderDuty.js'
+import { adminRiderDutyRouter } from './routes/adminRiderDuty.js'
 import { teamRouter } from './routes/team.js'
 import { stockRouter } from './routes/stock.js'
 import { purchasingRouter } from './routes/purchasing.js'
@@ -104,6 +107,8 @@ export function createApp() {
   app.use('/prescriptions', prescriptionRouter)
   app.use('/notifications', notificationRouter)
   app.use('/rider', riderRouter)
+  app.use('/rider', riderDutyRouter)
+  app.use('/admin/rider-duty', adminRiderDutyRouter)
   app.use('/admin/products/import', importRouter)
   app.use('/admin/reports', reportRouter)
   app.use('/admin/stock', stockRouter)
@@ -111,6 +116,7 @@ export function createApp() {
   app.use('/admin/pos', posRouter)
   app.use('/admin/erp/accounting', accountingRouter)
   app.use('/admin/erp/khata', khataRouter)
+  app.use('/admin/erp/intelligence', intelligenceRouter)
   app.use('/admin/erp', erpPhase2Router)
   app.use('/admin', teamRouter)
   app.use('/admin', adminRouter)

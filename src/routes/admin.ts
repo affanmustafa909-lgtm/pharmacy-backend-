@@ -23,7 +23,11 @@ import {
 import { normalizeMobileConfig } from '../services/mobileConfig.js'
 import { listAdminCodSubmissions, reconcileCodSubmission } from '../services/codCash.js'
 import { assertOtpReadyForDelivery } from '../services/deliveryOtp.js'
-import { assertProofReadyForDelivery, resolveProofFile } from '../services/deliveryProof.js'
+import {
+  assertProofReadyForDelivery,
+  countPodEvidence,
+  resolveProofFile,
+} from '../services/deliveryProof.js'
 import {
   notifyCustomer,
   notifyRiderInbox,
@@ -33,6 +37,7 @@ import { assertStatusTransition } from '../services/orderStatus.js'
 import {
   accessibleStoreIds,
   assertStoreAccess,
+  assertSuperAdmin,
   canManageOrders,
   canReviewPrescriptions,
   writeAudit,
@@ -301,6 +306,7 @@ adminRouter.get('/categories', async (req, res, next) => {
 
 adminRouter.post('/categories', async (req, res, next) => {
   try {
+    assertSuperAdmin(req.user!, 'Only Super Admin can create categories')
     const body = z.object({ name: z.string().trim().min(1).max(80) }).parse(req.body)
     const created = await prisma.category.upsert({
       where: { name: body.name },
@@ -315,6 +321,7 @@ adminRouter.post('/categories', async (req, res, next) => {
 
 adminRouter.patch('/categories/:id', async (req, res, next) => {
   try {
+    assertSuperAdmin(req.user!, 'Only Super Admin can update categories')
     const body = z.object({ name: z.string().trim().min(1).max(80) }).parse(req.body)
     const existing = await prisma.category.findUnique({ where: { id: req.params.id } })
     if (!existing) throw new HttpError(404, 'Category not found')
@@ -334,6 +341,7 @@ adminRouter.patch('/categories/:id', async (req, res, next) => {
 
 adminRouter.delete('/categories/:id', async (req, res, next) => {
   try {
+    assertSuperAdmin(req.user!, 'Only Super Admin can delete categories')
     const existing = await prisma.category.findUnique({ where: { id: req.params.id } })
     if (!existing) throw new HttpError(404, 'Category not found')
     await prisma.product.updateMany({
@@ -362,6 +370,7 @@ adminRouter.get('/companies', async (req, res, next) => {
 
 adminRouter.post('/companies', async (req, res, next) => {
   try {
+    assertSuperAdmin(req.user!, 'Only Super Admin can manage companies')
     const body = z
       .object({
         name: z.string().trim().min(1).max(80),
@@ -381,6 +390,7 @@ adminRouter.post('/companies', async (req, res, next) => {
 
 adminRouter.patch('/companies/:id', async (req, res, next) => {
   try {
+    assertSuperAdmin(req.user!, 'Only Super Admin can manage companies')
     const body = z
       .object({
         name: z.string().trim().min(1).max(80).optional(),
@@ -410,6 +420,7 @@ adminRouter.patch('/companies/:id', async (req, res, next) => {
 
 adminRouter.delete('/companies/:id', async (req, res, next) => {
   try {
+    assertSuperAdmin(req.user!, 'Only Super Admin can manage companies')
     const existing = await prisma.company.findUnique({ where: { id: req.params.id } })
     if (!existing) throw new HttpError(404, 'Company not found')
     await prisma.product.updateMany({
@@ -1675,7 +1686,12 @@ adminRouter.post('/orders/:number/status', async (req, res, next) => {
     // No undocumented admin bypass — incomplete OTP/POD must be completed first.
     if (body.status === 'delivered' && order.deliveryType !== 'pickup') {
       assertOtpReadyForDelivery(order)
-      assertProofReadyForDelivery(order.id, order.deliveryProofs.length)
+      const evidence = await countPodEvidence(order.id)
+      assertProofReadyForDelivery(order.id, evidence.total, {
+        photo: evidence.photo,
+        signature: evidence.signature,
+        gpsVerified: evidence.gpsVerified,
+      })
     }
 
     if (
@@ -2199,12 +2215,29 @@ adminRouter.get('/orders/:number/delivery-proofs', async (req, res, next) => {
     await assertStoreAccess(req.user!, order.storeId)
     res.json({
       orderNumber: order.number,
+      deliveryVerification: {
+        otpVerified: Boolean(order.deliveryOtpVerifiedAt),
+        otpVerifiedAt: order.deliveryOtpVerifiedAt?.toISOString() ?? null,
+        deliveredAt: order.deliveredAt?.toISOString() ?? null,
+        podLat: order.podLat ?? null,
+        podLng: order.podLng ?? null,
+        podGpsVerified: order.podGpsVerified,
+        podGpsDistanceM: order.podGpsDistanceM ?? null,
+        deliveryFailedAt: order.deliveryFailedAt?.toISOString() ?? null,
+        deliveryFailReason: order.deliveryFailReason || '',
+      },
       proofs: order.deliveryProofs.map((proof) => ({
         id: proof.id,
+        kind: proof.kind,
         riderId: proof.riderId,
         riderName: proof.rider.name,
         mimeType: proof.mimeType,
         byteSize: proof.byteSize,
+        lat: proof.lat,
+        lng: proof.lng,
+        gpsVerified: proof.gpsVerified,
+        gpsDistanceM: proof.gpsDistanceM,
+        note: proof.note,
         createdAt: proof.createdAt.toISOString(),
       })),
     })
@@ -3186,19 +3219,24 @@ adminRouter.delete('/reminders/:id', async (req, res, next) => {
 })
 
 /* Admin mobile app configuration */
-adminRouter.get('/mobile-config', async (_req, res) => {
-  const setting = await prisma.setting.findUnique({ where: { id: 'default' } })
-  const promos = await prisma.promoCode.findMany({ orderBy: { code: 'asc' } })
-  res.json({
-    config: normalizeMobileConfig(setting?.mobileConfig, setting?.currency),
-    promos: promos.map((promo) => ({
-      id: promo.id,
-      code: promo.code,
-      label: promo.label,
-      discount: money(promo.discount),
-      active: promo.active,
-    })),
-  })
+adminRouter.get('/mobile-config', async (req, res, next) => {
+  try {
+    assertSuperAdmin(req.user!, 'Only Super Admin can view mobile app content')
+    const setting = await prisma.setting.findUnique({ where: { id: 'default' } })
+    const promos = await prisma.promoCode.findMany({ orderBy: { code: 'asc' } })
+    res.json({
+      config: normalizeMobileConfig(setting?.mobileConfig, setting?.currency),
+      promos: promos.map((promo) => ({
+        id: promo.id,
+        code: promo.code,
+        label: promo.label,
+        discount: money(promo.discount),
+        active: promo.active,
+      })),
+    })
+  } catch (error) {
+    next(error)
+  }
 })
 
 adminRouter.put('/mobile-config', async (req, res, next) => {
@@ -3502,6 +3540,7 @@ adminRouter.put('/currency', async (req, res, next) => {
 
 adminRouter.post('/settings', async (req, res, next) => {
   try {
+    assertSuperAdmin(req.user!, 'Only Super Admin can update global settings')
     const patch = z.object({
       storeName: z.string().trim().min(1).max(80).optional(),
       alertEmail: z.boolean().optional(),

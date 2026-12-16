@@ -430,18 +430,49 @@ authRouter.post('/change-credentials', requireAuth, async (req, res, next) => {
 
 authRouter.post('/login', async (req, res, next) => {
   try {
-    const body = z.object({
-      email: z.string().trim().email(),
-      password: z.string().min(6),
-    }).parse(req.body)
+    // Rider app shows "Email / Phone" — accept either. Customers still sign in with email.
+    const body = z
+      .object({
+        email: z.string().trim().min(3).max(160).optional(),
+        phone: z.string().trim().min(6).max(40).optional(),
+        password: z.string().min(6),
+      })
+      .refine((value) => Boolean(value.email?.trim() || value.phone?.trim()), {
+        message: 'Enter your email or phone number',
+      })
+      .parse(req.body)
 
-    limit(body.email.toLowerCase())
-    const user = await prisma.user.findUnique({ where: { email: body.email.toLowerCase() } })
+    const email = body.email?.trim().toLowerCase() || ''
+    const phoneRaw = body.phone?.trim() || (!email.includes('@') ? body.email?.trim() || '' : '')
+    const phoneDigits = phoneRaw.replace(/\D/g, '')
+    const identifier = email || phoneRaw
+    limit(identifier.toLowerCase())
+
+    let user =
+      email && email.includes('@')
+        ? await prisma.user.findUnique({ where: { email } })
+        : null
+
+    // Phone lookup is RIDER-only so customer accounts are never matched by phone here.
+    if (!user && phoneDigits.length >= 6) {
+      user = await prisma.user.findFirst({
+        where: {
+          role: 'RIDER',
+          OR: [
+            { phone: phoneRaw },
+            { phone: phoneDigits },
+            { phone: { endsWith: phoneDigits.slice(-10) } },
+          ],
+        },
+        orderBy: { createdAt: 'asc' },
+      })
+    }
+
     if (!user) {
-      throw new HttpError(401, 'No account found. Please sign up first.', 'USER_NOT_FOUND')
+      throw new HttpError(401, 'Account not found.', 'USER_NOT_FOUND')
     }
     if (!(await checkPassword(body.password, user.passwordHash))) {
-      throw new HttpError(401, 'Email or password is incorrect', 'INVALID_CREDENTIALS')
+      throw new HttpError(401, 'Invalid credentials.', 'INVALID_CREDENTIALS')
     }
 
     if (user.role === 'RIDER') {
@@ -449,28 +480,27 @@ authRouter.post('/login', async (req, res, next) => {
         where: { userId: user.id },
       })
 
-      if (!rider) throw new HttpError(403, 'No rider profile found for this account')
+      if (!rider) {
+        throw new HttpError(403, 'Account not found.', 'USER_NOT_FOUND')
+      }
 
       if (rider.approvalStatus === 'pending') {
-        throw new HttpError(
-          403,
-          'Your rider application is pending admin approval. You can sign in after approval.',
-          'RIDER_PENDING',
-        )
+        throw new HttpError(403, 'Application pending approval.', 'RIDER_PENDING')
       }
 
       if (rider.approvalStatus === 'rejected') {
         throw new HttpError(
           403,
           rider.rejectedReason
-            ? `Rider application rejected: ${rider.rejectedReason}`
-            : 'Your rider application was rejected by admin.',
+            ? `Application rejected. ${rider.rejectedReason}`
+            : 'Application rejected.',
           'RIDER_REJECTED',
         )
       }
 
+      // Approved but deactivated or not yet assigned a pharmacy by admin.
       if (!rider.active || !rider.storeId) {
-        throw new HttpError(403, 'Your rider account is not assigned to a pharmacy yet')
+        throw new HttpError(403, 'Account inactive.', 'RIDER_INACTIVE')
       }
     }
 
@@ -490,7 +520,7 @@ authRouter.post('/login', async (req, res, next) => {
   } catch (error) {
     next(
       error instanceof z.ZodError
-        ? new HttpError(400, 'Enter a valid email and password')
+        ? new HttpError(400, error.issues[0]?.message || 'Enter a valid email/phone and password')
         : error,
     )
   }
@@ -639,14 +669,32 @@ authRouter.patch('/me', requireAuth, async (req, res, next) => {
   }
 })
 
-/** Public list of pharmacies riders can apply for (admin still assigns on approval). */
+/**
+ * Public list of pharmacies riders can prefer during registration.
+ * Preference only — admin still assigns the working store on approval.
+ * Do not require acceptingOrders: registration preference is broader than live checkout.
+ */
+async function listRiderApplyStores() {
+  return prisma.store.findMany({
+    where: { status: 'active' },
+    select: { id: true, name: true, address: true, city: true },
+    orderBy: [{ city: 'asc' }, { name: 'asc' }],
+  })
+}
+
+authRouter.get('/rider/apply-stores', async (_req, res, next) => {
+  try {
+    const stores = await listRiderApplyStores()
+    res.json({ stores })
+  } catch (error) {
+    next(error)
+  }
+})
+
+/** @deprecated Prefer GET /auth/rider/apply-stores — kept for older Rider app builds. */
 authRouter.get('/rider/stores', async (_req, res, next) => {
   try {
-    const stores = await prisma.store.findMany({
-      where: { status: 'active', acceptingOrders: true },
-      select: { id: true, name: true, address: true, city: true },
-      orderBy: { name: 'asc' },
-    })
+    const stores = await listRiderApplyStores()
     res.json({ stores })
   } catch (error) {
     next(error)
@@ -697,6 +745,12 @@ authRouter.post(
       })
       if (!preferredStore) throw new HttpError(400, 'Preferred pharmacy was not found')
 
+      // preferredStoreId is a preference only — do not activate or authorize this store.
+      // Keep storeId as the preference so Admin Rider Management can see it; active stays false
+      // and approvalStatus stays pending until an admin approves and (re)assigns.
+      const preferenceNote = `Preferred pharmacy: ${preferredStore.name} (${preferredStore.id})`
+      const notes = [body.notes?.trim(), preferenceNote].filter(Boolean).join('\n')
+
       const passwordHash = await hashPassword(body.password)
       const user = await prisma.user.create({
         data: {
@@ -705,18 +759,20 @@ authRouter.post(
           name: body.name,
           phone: body.phone,
           role: 'RIDER',
-          storeId: preferredStore.id,
+          // No operational store until admin approval assigns one.
+          storeId: null,
         },
       })
 
       const rider = await prisma.rider.create({
         data: {
           userId: user.id,
+          // Preference visible in admin list via store relation; not operational until approved+active.
           storeId: preferredStore.id,
           name: body.name,
           phone: body.phone,
           vehicle: body.vehicle?.trim() || 'Bike',
-          notes: body.notes ?? '',
+          notes,
           active: false,
           isPrimary: false,
           approvalStatus: 'pending',

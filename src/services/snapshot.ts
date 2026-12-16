@@ -119,14 +119,24 @@ export async function buildSnapshot(actor: AuthUser) {
       }),
       prisma.prescription.findMany({ where: storeFilter, include: { store: true, reviewer: true }, orderBy: { submittedAt: 'desc' }, take: 100 }),
       prisma.user.findMany({
-        where: { role: 'CUSTOMER' },
+        where: allowedIds
+          ? {
+              role: 'CUSTOMER',
+              OR: [
+                { orders: { some: storeFilter } },
+                { creditAccounts: { some: storeFilter } },
+              ],
+            }
+          : { role: 'CUSTOMER' },
         include: {
           orders: { where: storeFilter },
           addresses: { orderBy: [{ isDefault: 'desc' }, { label: 'asc' }] },
         },
         orderBy: { createdAt: 'desc' },
       }),
-      prisma.reminder.findMany({ orderBy: { medicine: 'asc' } }),
+      allowedIds && allowedIds.length === 0
+        ? Promise.resolve([])
+        : prisma.reminder.findMany({ orderBy: { medicine: 'asc' } }),
       prisma.campaign.findMany(),
       prisma.careEvent.findMany({ orderBy: { createdAt: 'desc' }, take: 20 }),
       prisma.messageThread.findMany({
@@ -134,7 +144,9 @@ export async function buildSnapshot(actor: AuthUser) {
         include: { customer: true, store: true, messages: { orderBy: { createdAt: 'asc' } } },
       }),
       prisma.notice.findMany({ where: noticeWhere, orderBy: { createdAt: 'desc' }, take: 40 }),
-      prisma.payout.findMany({ orderBy: { createdAt: 'desc' }, take: 20 }),
+      allowedIds
+        ? Promise.resolve([])
+        : prisma.payout.findMany({ orderBy: { createdAt: 'desc' }, take: 20 }),
       prisma.setting.findUnique({ where: { id: 'default' } }),
       prisma.promoCode.findMany({ orderBy: { code: 'asc' } }),
       prisma.inventoryBatch.findMany({ where: storeFilter, take: 500 }),

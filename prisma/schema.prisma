@@ -61,6 +61,18 @@ enum OrderStatus {
   collected
   out_for_delivery
   delivered
+  delivery_failed
+  cancelled
+}
+
+enum RiderDutyShiftStatus {
+  active
+  on_break
+  completed
+}
+
+enum RiderScheduleStatus {
+  scheduled
   cancelled
 }
 
@@ -234,6 +246,7 @@ model User {
   paymentTransactions     PaymentTransaction[]
   stockAlerts             StockAlert[]
   notifications           CustomerNotification[]
+  deviceTokens            CustomerDeviceToken[]
   assignments             StoreAssignment[]
   invitesSent             StaffInvite[]          @relation("InviteSender")
   audits                  AuditLog[]
@@ -451,6 +464,8 @@ model Store {
   expenses         Expense[]
   doctors          Doctor[]
   doctorReferrals  DoctorReferral[]
+  dutySchedules    RiderDutySchedule[]
+  dutyShifts       RiderDutyShift[]
 }
 
 model StoreDeliveryOption {
@@ -504,11 +519,67 @@ model Rider {
   deviceTokens         RiderDeviceToken[]
   codSubmissions       CodCashSubmission[]
   deliveryProofs       DeliveryProof[]
+  dutySchedules        RiderDutySchedule[]
+  dutyShifts           RiderDutyShift[]
 
   @@index([storeId, active])
   @@index([storeId, isPrimary])
   @@index([approvalStatus, createdAt])
   @@index([isOnline, active])
+}
+
+/** Admin-planned rider working window (duty schedule — not POS CashShift). */
+model RiderDutySchedule {
+  id          String              @id @default(cuid())
+  storeId     String
+  store       Store               @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  riderId     String
+  rider       Rider               @relation(fields: [riderId], references: [id], onDelete: Cascade)
+  startsAt    DateTime
+  endsAt      DateTime
+  notes       String              @default("")
+  status      RiderScheduleStatus @default(scheduled)
+  createdById String?
+  createdAt   DateTime            @default(now())
+  updatedAt   DateTime            @updatedAt
+  shifts      RiderDutyShift[]
+
+  @@index([storeId, startsAt])
+  @@index([riderId, startsAt])
+  @@index([status, startsAt])
+}
+
+/** Actual rider clock-in session linked optionally to a schedule. */
+model RiderDutyShift {
+  id              String               @id @default(cuid())
+  storeId         String
+  store           Store                @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  riderId         String
+  rider           Rider                @relation(fields: [riderId], references: [id], onDelete: Cascade)
+  scheduleId      String?
+  schedule        RiderDutySchedule?   @relation(fields: [scheduleId], references: [id], onDelete: SetNull)
+  status          RiderDutyShiftStatus @default(active)
+  startedAt       DateTime             @default(now())
+  endedAt         DateTime?
+  breakStartedAt  DateTime?
+  totalBreakMs    Int                  @default(0)
+  createdAt       DateTime             @default(now())
+  updatedAt       DateTime             @updatedAt
+  breaks          RiderDutyBreak[]
+
+  @@index([riderId, status])
+  @@index([storeId, status, startedAt])
+  @@index([scheduleId])
+}
+
+model RiderDutyBreak {
+  id        String         @id @default(cuid())
+  shiftId   String
+  shift     RiderDutyShift @relation(fields: [shiftId], references: [id], onDelete: Cascade)
+  startedAt DateTime       @default(now())
+  endedAt   DateTime?
+
+  @@index([shiftId, startedAt])
 }
 
 model RiderNotification {
@@ -991,6 +1062,17 @@ model Order {
   deliveryOtpEmailError  String             @default("")
   deliveryOtpEmailSentAt DateTime?
   deliveredAt          DateTime?
+  /** Pharmacy handover barcode/QR verified by assigned rider before pickup. */
+  pickupVerifiedAt         DateTime?
+  pickupVerifiedCodeNorm   String              @default("")
+  pickupVerifiedByRiderId  String?
+  /** POD GPS captured at successful delivery confirmation. */
+  podLat                   Float?
+  podLng                   Float?
+  podGpsVerified           Boolean             @default(false)
+  podGpsDistanceM          Float?
+  deliveryFailedAt         DateTime?
+  deliveryFailReason       String              @default("")
   productSubtotal      Decimal             @db.Decimal(12, 2)
   deliveryCharge       Decimal             @db.Decimal(12, 2)
   taxRate              Decimal?            @db.Decimal(5, 2)
@@ -1067,20 +1149,28 @@ model CodReconciliation {
   @@index([adminId, createdAt])
 }
 
-/** Private delivery photo proof (served only via authenticated endpoints). */
+/** Private delivery evidence (photo / signature / failed-delivery) — authenticated download only. */
 model DeliveryProof {
-  id        String   @id @default(cuid())
-  orderId   String
-  order     Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
-  riderId   String
-  rider     Rider    @relation(fields: [riderId], references: [id], onDelete: Restrict)
+  id           String   @id @default(cuid())
+  orderId      String
+  order        Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  riderId      String
+  rider        Rider    @relation(fields: [riderId], references: [id], onDelete: Restrict)
+  /** photo | signature | failed_evidence */
+  kind         String   @default("photo")
   /** Relative path under private/delivery-proofs — never a public URL. */
-  storageKey String
-  mimeType  String   @default("image/jpeg")
-  byteSize  Int      @default(0)
-  createdAt DateTime @default(now())
+  storageKey   String
+  mimeType     String   @default("image/jpeg")
+  byteSize     Int      @default(0)
+  lat          Float?
+  lng          Float?
+  gpsVerified  Boolean  @default(false)
+  gpsDistanceM Float?
+  note         String   @default("")
+  createdAt    DateTime @default(now())
 
   @@index([orderId, createdAt])
+  @@index([orderId, kind])
   @@index([riderId, createdAt])
 }
 
@@ -1254,6 +1344,19 @@ model CustomerNotification {
 
   @@index([customerId, createdAt])
   @@index([customerId, read])
+}
+
+/** FCM registration tokens for the Customer Android/iOS apps. */
+model CustomerDeviceToken {
+  id         String   @id @default(cuid())
+  customerId String
+  customer   User     @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  token      String   @unique
+  platform   String   @default("android")
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@index([customerId])
 }
 
 model Reminder {

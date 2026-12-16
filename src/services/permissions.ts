@@ -49,6 +49,29 @@ export async function accessibleStoreIds(user: AuthUser): Promise<string[] | nul
   return access.map((item) => item.storeId)
 }
 
+export function assertSuperAdmin(user: AuthUser, message = 'Super Admin access is required') {
+  if (user.role !== 'ADMIN') {
+    throw new HttpError(403, message)
+  }
+}
+
+export async function resolveAuthorizedStores(
+  user: AuthUser,
+  requestedStoreId?: string | null,
+): Promise<string[] | null> {
+  const s = (requestedStoreId ?? '').trim()
+  if (s && s !== 'all') {
+    await assertStoreAccess(user, s)
+    return [s]
+  }
+  const allowed = await accessibleStoreIds(user)
+  if (allowed === null) return null
+  if (allowed.length === 0) {
+    throw new HttpError(403, 'No pharmacy branch is assigned to this account')
+  }
+  return allowed
+}
+
 export async function assertStoreAccess(
   user: AuthUser,
   storeId: string,

@@ -632,11 +632,26 @@ export function mapOrderDetail(order: {
   deliveryArrivedAt?: Date | null
   deliveryOtpHash?: string | null
   deliveredAt?: Date | null
+  podLat?: number | null
+  podLng?: number | null
+  podGpsVerified?: boolean | null
+  podGpsDistanceM?: number | null
+  deliveryFailedAt?: Date | null
+  deliveryFailReason?: string | null
+  pickupVerifiedAt?: Date | null
+  pickupVerifiedCodeNorm?: string | null
+  pickupVerifiedByRiderId?: string | null
   deliveryProofs?: Array<{
     id: string
+    kind?: string
     createdAt: Date
     mimeType?: string
     byteSize?: number
+    lat?: number | null
+    lng?: number | null
+    gpsVerified?: boolean
+    gpsDistanceM?: number | null
+    note?: string
   }>
   items: Array<{
     id?: string
@@ -646,7 +661,7 @@ export function mapOrderDetail(order: {
     quantity: number
     lineTotal: Prisma.Decimal
     productId: string | null
-    product?: { imageUrl: string } | null
+    product?: { imageUrl: string; rackLocation?: string | null; barcode?: string | null } | null
     productReview?: {
       id: string
       rating: number
@@ -666,7 +681,14 @@ export function mapOrderDetail(order: {
     rate: Prisma.Decimal
     percentBase: string | null
   }>
-  store: { name: string; address: string; openUntil: string; phone: string }
+  store: {
+    name: string
+    address: string
+    openUntil: string
+    phone: string
+    mapLat?: number | null
+    mapLng?: number | null
+  }
   rider?: { id: string; name: string; phone: string; vehicle: string } | null
   activities?: Array<{ label: string; detail: string; actor: string; createdAt: Date }>
 }) {
@@ -683,6 +705,7 @@ export function mapOrderDetail(order: {
     preparing: 2,
     out_for_delivery: 3,
     delivered: 4,
+    delivery_failed: 4,
     cancelled: 0,
   }
   const completed = (pickup ? pickupRank : deliveryRank)[order.status] ?? 1
@@ -720,13 +743,29 @@ export function mapOrderDetail(order: {
       ...getDeliveryOtpPublicStatus(order),
       proofRequired: process.env.DELIVERY_PROOF_REQUIRED === '1',
       proofCount: order.deliveryProofs?.length ?? 0,
+      photoCount: (order.deliveryProofs ?? []).filter((p) => (p as { kind?: string }).kind !== 'signature' && (p as { kind?: string }).kind !== 'failed_evidence').length,
+      signatureCount: (order.deliveryProofs ?? []).filter((p) => (p as { kind?: string }).kind === 'signature').length,
+      signatureRequired: process.env.DELIVERY_SIGNATURE_REQUIRED !== '0',
+      gpsRequired: process.env.DELIVERY_GPS_REQUIRED !== '0',
+      gpsVerified: Boolean(order.podGpsVerified) || (order.deliveryProofs ?? []).some((p) => (p as { gpsVerified?: boolean }).gpsVerified),
+      podLat: order.podLat ?? null,
+      podLng: order.podLng ?? null,
+      podGpsDistanceM: order.podGpsDistanceM ?? null,
+      deliveryFailedAt: order.deliveryFailedAt?.toISOString() ?? null,
+      deliveryFailReason: order.deliveryFailReason || '',
       deliveredAt: order.deliveredAt?.toISOString() ?? null,
     },
     deliveryProofs: (order.deliveryProofs ?? []).map((proof) => ({
       id: proof.id,
+      kind: (proof as { kind?: string }).kind || 'photo',
       createdAt: proof.createdAt.toISOString(),
       mimeType: proof.mimeType || 'image/jpeg',
       byteSize: proof.byteSize ?? 0,
+      lat: (proof as { lat?: number | null }).lat ?? null,
+      lng: (proof as { lng?: number | null }).lng ?? null,
+      gpsVerified: Boolean((proof as { gpsVerified?: boolean }).gpsVerified),
+      gpsDistanceM: (proof as { gpsDistanceM?: number | null }).gpsDistanceM ?? null,
+      note: (proof as { note?: string }).note || '',
     })),
     addressLine: order.addressLine,
     recipientName: String(order.recipientName ?? '').trim() || null,
@@ -736,6 +775,16 @@ export function mapOrderDetail(order: {
     storeAddress: order.store.address,
     openUntil: order.store.openUntil,
     storePhone: order.store.phone,
+    // Real pharmacy map coords only — never fabricate when unset.
+    storeLatitude: order.store.mapLat ?? null,
+    storeLongitude: order.store.mapLng ?? null,
+    mapLat: order.store.mapLat ?? null,
+    mapLng: order.store.mapLng ?? null,
+    pickupVerification: {
+      verified: Boolean(order.pickupVerifiedAt),
+      verifiedAt: order.pickupVerifiedAt?.toISOString() ?? null,
+      verifiedByRiderId: order.pickupVerifiedByRiderId ?? null,
+    },
     riderName: order.rider?.name ?? null,
     riderPhone: order.rider?.phone ?? null,
     rider: order.rider
@@ -754,29 +803,37 @@ export function mapOrderDetail(order: {
     bfpCharge: money(order.bfpCharge),
     prescriptionNumber: order.prescriptionNumber || null,
     itemCount: order.items.reduce((sum, item) => sum + item.quantity, 0),
-    items: order.items.map((item) => ({
-      id: item.id,
-      productId: item.productId,
-      name: item.name,
-      sku: item.sku,
-      imageUrl: item.product?.imageUrl ?? '',
-      unitPrice: money(item.unitPrice),
-      quantity: item.quantity,
-      lineTotal: money(item.lineTotal),
-      productReview: item.productReview
-        ? {
-            id: item.productReview.id,
-            rating: item.productReview.rating,
-            comment: item.productReview.comment,
-            photos: Array.isArray(item.productReview.photos) ? item.productReview.photos : [],
-            status: item.productReview.status,
-            moderationNotes: item.productReview.moderationNotes,
-            canEdit: item.productReview.status !== 'approved',
-            createdAt: item.productReview.createdAt.toISOString(),
-            updatedAt: item.productReview.updatedAt.toISOString(),
-          }
-        : null,
-    })),
+    items: order.items.map((item) => {
+      const rack = String(item.product?.rackLocation ?? '').trim()
+      const barcode = String(item.product?.barcode ?? '').trim()
+      return {
+        id: item.id,
+        productId: item.productId,
+        name: item.name,
+        sku: item.sku,
+        imageUrl: item.product?.imageUrl ?? '',
+        unitPrice: money(item.unitPrice),
+        quantity: item.quantity,
+        lineTotal: money(item.lineTotal),
+        // Only expose real rack text from Product — empty string becomes null (never invent).
+        rackLocation: rack || null,
+        // Real product barcode for rider pickup scan UX (server still validates).
+        barcode: barcode || null,
+        productReview: item.productReview
+          ? {
+              id: item.productReview.id,
+              rating: item.productReview.rating,
+              comment: item.productReview.comment,
+              photos: Array.isArray(item.productReview.photos) ? item.productReview.photos : [],
+              status: item.productReview.status,
+              moderationNotes: item.productReview.moderationNotes,
+              canEdit: item.productReview.status !== 'approved',
+              createdAt: item.productReview.createdAt.toISOString(),
+              updatedAt: item.productReview.updatedAt.toISOString(),
+            }
+          : null,
+      }
+    }),
     charges: (order.charges ?? []).map((charge) => ({
       kind: charge.kind,
       label: charge.label,

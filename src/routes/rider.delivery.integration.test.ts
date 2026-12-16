@@ -252,6 +252,16 @@ test('Confirm → Pickup → Deliver advances status; skip is rejected', async (
   assert.equal(confirm.status, 200)
   assert.equal(confirm.body?.status, 'preparing')
 
+  const blockedPickup = await api('POST', `/rider/orders/${orderNumber}/pickup`, { token, body: {} })
+  assert.equal(blockedPickup.status, 409)
+
+  const verify = await api('POST', `/rider/orders/${orderNumber}/verify-pickup`, {
+    token,
+    body: { code: orderNumber },
+  })
+  assert.equal(verify.status, 200)
+  assert.equal(verify.body?.ok, true)
+
   const pickup = await api('POST', `/rider/orders/${orderNumber}/pickup`, { token, body: {} })
   assert.equal(pickup.status, 200)
   assert.equal(pickup.body?.status, 'out_for_delivery')

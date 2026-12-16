@@ -1268,3 +1268,147 @@ erpPhase2Router.post('/backup/export', async (req, res, next) => {
   }
 })
 
+/* =========================== CONTROLLED DRUG REGISTER =========================== */
+erpPhase2Router.get('/controlled-register', async (req, res, next) => {
+  try {
+    const storeId = String(req.query.storeId ?? '').trim()
+    if (storeId) await assertStoreAccess(req.user!, storeId)
+    const storeWhere = storeId ? { storeId } : {}
+
+    const [orderEntries, manualEntries] = await Promise.all([
+      prisma.orderItem.findMany({
+        where: {
+          product: { rxRequired: true },
+          order: { ...storeWhere, status: { not: 'cancelled' } },
+        },
+        select: {
+          id: true,
+          quantity: true,
+          name: true,
+          sku: true,
+          product: { select: { genericName: true, batch: true } },
+          order: {
+            select: {
+              number: true,
+              status: true,
+              customer: { select: { name: true } },
+              prescriptionNumber: true,
+              createdAt: true,
+              store: { select: { id: true, code: true, name: true } },
+            },
+          },
+        },
+        orderBy: { order: { createdAt: 'desc' } },
+        take: 100,
+      }),
+      prisma.auditLog.findMany({
+        where: { ...storeWhere, action: 'controlled_register_entry' },
+        include: {
+          actor: { select: { name: true } },
+          store: { select: { id: true, code: true, name: true } },
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 100,
+      }),
+    ])
+
+    const rows = [
+      ...manualEntries.map((m) => {
+        const meta = (m.meta ?? {}) as Record<string, unknown>
+        return {
+          id: m.id,
+          source: 'register' as const,
+          storeId: m.storeId ?? '',
+          storeCode: m.store?.code ?? '',
+          storeName: m.store?.name ?? '',
+          medicineName: String(meta.medicineName ?? ''),
+          sku: String(meta.sku ?? ''),
+          batchNumber: String(meta.batchNumber ?? ''),
+          quantity: Number(meta.quantity ?? 0),
+          patientName: String(meta.patientName ?? ''),
+          patientIdRef: String(meta.patientIdRef ?? ''),
+          prescriberName: String(meta.prescriberName ?? ''),
+          prescriptionRef: String(meta.prescriptionRef ?? ''),
+          recordedBy: m.actor?.name ?? 'Pharmacist',
+          notes: String(meta.notes ?? m.detail ?? ''),
+          occurredAt: m.createdAt.toISOString(),
+        }
+      }),
+      ...orderEntries.map((o) => ({
+        id: o.id,
+        source: 'order' as const,
+        storeId: o.order.store.id,
+        storeCode: o.order.store.code,
+        storeName: o.order.store.name,
+        medicineName: o.name,
+        sku: o.sku,
+        batchNumber: o.product?.batch ?? '',
+        quantity: o.quantity,
+        patientName: o.order.customer?.name ?? 'Customer',
+        patientIdRef: '',
+        prescriberName: '',
+        prescriptionRef: o.order.prescriptionNumber || o.order.number,
+        recordedBy: `Order ${o.order.status}`,
+        notes: `Order ${o.order.number}`,
+        occurredAt: o.order.createdAt.toISOString(),
+      })),
+    ].sort((a, b) => b.occurredAt.localeCompare(a.occurredAt))
+
+    res.json({ items: rows })
+  } catch (error) {
+    next(error)
+  }
+})
+
+erpPhase2Router.post('/controlled-register', async (req, res, next) => {
+  try {
+    const body = z
+      .object({
+        storeId: z.string().min(1),
+        productId: z.string().min(1),
+        patientName: z.string().trim().min(2).max(120),
+        patientIdRef: z.string().trim().max(60).optional().default(''),
+        prescriberName: z.string().trim().min(2).max(120),
+        prescriptionRef: z.string().trim().min(2).max(80),
+        quantity: z.coerce.number().int().min(1).max(1000),
+        batchNumber: z.string().trim().max(60).optional().default(''),
+        notes: z.string().trim().max(300).optional().default(''),
+      })
+      .parse(req.body)
+
+    await assertStoreAccess(req.user!, body.storeId)
+
+    const product = await prisma.product.findFirst({
+      where: { id: body.productId, storeId: body.storeId },
+      select: { id: true, name: true, sku: true, batch: true },
+    })
+    if (!product) throw new HttpError(404, 'Product not found in selected branch')
+
+    const entry = await prisma.auditLog.create({
+      data: {
+        actorId: req.user!.id,
+        storeId: body.storeId,
+        action: 'controlled_register_entry',
+        detail: `${product.name} (${product.sku}) × ${body.quantity} · Rx ${body.prescriptionRef} · Patient ${body.patientName}`,
+        meta: {
+          productId: product.id,
+          medicineName: product.name,
+          sku: product.sku,
+          batchNumber: body.batchNumber || product.batch,
+          quantity: body.quantity,
+          patientName: body.patientName,
+          patientIdRef: body.patientIdRef,
+          prescriberName: body.prescriberName,
+          prescriptionRef: body.prescriptionRef,
+          notes: body.notes,
+        },
+      },
+    })
+
+    res.status(201).json({ id: entry.id, ok: true })
+  } catch (error) {
+    next(zodError(error))
+  }
+})
+
+

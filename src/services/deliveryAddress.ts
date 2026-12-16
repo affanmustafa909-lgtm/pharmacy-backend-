@@ -79,6 +79,22 @@ export function assertDeliveryAddress(input: DeliveryAddressInput) {
 }
 
 /**
+ * Resolve checkout address coords from either lat/lng or latitude/longitude.
+ * Returns nulls when missing/invalid — never invents coordinates.
+ */
+export function resolveCheckoutCoords(raw: Record<string, unknown>) {
+  const latRaw = raw.lat ?? raw.latitude
+  const lngRaw = raw.lng ?? raw.longitude
+  const lat = typeof latRaw === 'number' && Number.isFinite(latRaw) ? latRaw : null
+  const lng = typeof lngRaw === 'number' && Number.isFinite(lngRaw) ? lngRaw : null
+  if (lat == null || lng == null) return { lat: null as number | null, lng: null as number | null }
+  if (lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+    return { lat: null, lng: null }
+  }
+  return { lat, lng }
+}
+
+/**
  * Match city/area against store deliveryArea text.
  * Empty zone does NOT mean nationwide — Admin must list cities/areas explicitly
  * (or set "all" / "nationwide pakistan" when the business confirms full coverage).

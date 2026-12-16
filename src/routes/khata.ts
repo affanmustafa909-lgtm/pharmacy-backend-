@@ -36,6 +36,9 @@ async function resolveStoreScope(user: AuthUser, storeId?: string): Promise<stri
     return [storeId]
   }
   const allowed = await accessibleStoreIds(user)
+  if (allowed !== null && allowed.length === 0) {
+    throw new HttpError(403, 'No pharmacy branch is assigned to this account')
+  }
   return allowed ?? null
 }
 
