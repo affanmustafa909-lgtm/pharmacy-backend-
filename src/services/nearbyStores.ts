@@ -2,12 +2,17 @@ import type { ChargeRule } from '@prisma/client'
 import { calculateCharges, type ChargeRuleInput } from '../domain/charges.js'
 import { getStoreOrderEligibility } from '../domain/storeAvailability.js'
 import { prisma } from '../lib/prisma.js'
+import { HttpError } from '../lib/http.js'
+import { isWithinPakistan } from '../lib/pakistanBoundary.js'
+import { isPakistanCountry, normalizePakistanPhone, normalizePakistanRegion } from '../lib/pakistanAddress.js'
 import { formatAddressLine, geocodeStructuredAddress } from './geocode.js'
-import { haversineDistanceKm } from './distance.js'
+import { getDeliveryDistanceKm, haversineDistanceKm } from './distance.js'
+import { DEFAULT_MAX_DELIVERY_DISTANCE_KM } from '../domain/deliveryArea.js'
 import { formatAddressLine as formatCustomerLine, storeCoversArea } from './deliveryAddress.js'
 import { money } from './money.js'
+import { getDeliveryEtaMinutes } from '../domain/deliveryEta.js'
 
-/** Ignore geocoder hits that land far from every pharmacy pin (e.g. "sdf" → Iran). */
+/** Ignore geocoder hits that land far from every pharmacy pin (e.g. "sdf" â†’ Iran). */
 const GEOCODE_OUTLIER_KM = 80
 
 function toRule(rule: ChargeRule): ChargeRuleInput {
@@ -30,6 +35,9 @@ export type NearbyAddress = {
   street?: string
   area?: string
   city?: string
+  state?: string
+  country?: string
+  phone?: string
   landmark?: string
   line?: string
   lat?: number | null
@@ -43,14 +51,64 @@ export async function findNearbyStores(input: {
   skus?: { sku: string; quantity: number }[]
   deliveryType?: 'standard' | 'express' | 'pickup'
 }) {
+  const deliveryType = input.deliveryType ?? 'standard'
   let address = { ...input.address }
 
-  if (input.addressId && input.customerId) {
+  if (deliveryType !== 'pickup') {
+    if (input.addressId) {
+      if (!input.customerId) {
+        throw new HttpError(400, 'Customer is required to use a saved delivery address')
+      }
+
+      const saved = await prisma.customerAddress.findFirst({
+        where: { id: input.addressId, customerId: input.customerId },
+      })
+
+      if (!saved) {
+        throw new HttpError(400, 'Selected delivery address was not found')
+      }
+
+      address = {
+        houseNo: saved.houseNo,
+        street: saved.street,
+        area: saved.subCity,
+        city: saved.city,
+        state: saved.state,
+        country: saved.country,
+        phone: saved.phone,
+        landmark: saved.landmark,
+        line: saved.line,
+        lat: saved.latitude,
+        lng: saved.longitude,
+      }
+    }
+
+    if (!address.country || !isPakistanCountry(address.country)) {
+      throw new HttpError(400, 'Delivery addresses must be within Pakistan')
+    }
+    if (!address.state || !normalizePakistanRegion(address.state)) {
+      throw new HttpError(400, 'Select a valid Pakistani province or region')
+    }
+    if (!address.phone || !normalizePakistanPhone(address.phone)) {
+      throw new HttpError(400, 'Enter a valid Pakistani mobile number')
+    }
+    if ((address.lat == null) !== (address.lng == null)) {
+      throw new HttpError(400, 'Provide both delivery map coordinates')
+    }
+    if (
+      address.lat != null &&
+      address.lng != null &&
+      !isWithinPakistan(address.lat, address.lng)
+    ) {
+      throw new HttpError(400, 'Delivery map location must be within Pakistan')
+    }
+  } else if (input.addressId && input.customerId) {
     const saved = await prisma.customerAddress.findFirst({
       where: { id: input.addressId, customerId: input.customerId },
     })
     if (saved) {
       address = {
+        ...address,
         houseNo: saved.houseNo || address.houseNo,
         street: saved.street || address.street,
         area: saved.subCity || address.area,
@@ -115,9 +173,18 @@ export async function findNearbyStores(input: {
         }),
         new Promise<null>((resolve) => setTimeout(() => resolve(null), 4000)),
       ])
-      if (geocoded) {
+      if (
+        geocoded &&
+        isPakistanCountry(geocoded.country) &&
+        isWithinPakistan(geocoded.latitude, geocoded.longitude)
+      ) {
         const nearestKm = stores
-          .filter((store) => store.mapLat != null && store.mapLng != null)
+          .filter(
+            (store) =>
+              store.mapLat != null &&
+              store.mapLng != null &&
+              isWithinPakistan(store.mapLat, store.mapLng),
+          )
           .map((store) =>
             haversineDistanceKm({
               fromLat: store.mapLat!,
@@ -127,7 +194,7 @@ export async function findNearbyStores(input: {
             }),
           )
           .sort((a, b) => a - b)[0]
-        // Fake / ambiguous text like "sdf" can resolve overseas — ignore those pins.
+        // Ignore ambiguous geocoder hits far from every Pakistani pharmacy pin.
         if (nearestKm == null || nearestKm <= GEOCODE_OUTLIER_KM) {
           lat = geocoded.latitude
           lng = geocoded.longitude
@@ -138,7 +205,12 @@ export async function findNearbyStores(input: {
     }
   }
 
-  const deliveryType = input.deliveryType ?? 'standard'
+  if (deliveryType !== 'pickup') {
+    if (lat == null || lng == null || !isWithinPakistan(lat, lng)) {
+      throw new HttpError(400, 'Confirm a map pin within Pakistan for delivery')
+    }
+  }
+
   const skuQty = new Map((input.skus ?? []).map((item) => [item.sku, item.quantity]))
   const hasCustomerGeo = lat != null && lng != null
 
@@ -160,12 +232,26 @@ export async function findNearbyStores(input: {
 
   const closedInRangeReasons = new Map<string, string>()
 
-  let rows = stores
-    .map((store) => {
+  let rows = (await Promise.all(stores.map(async (store) => {
+      if (
+        deliveryType !== 'pickup' &&
+        store.mapLat != null &&
+        store.mapLng != null &&
+        !isWithinPakistan(store.mapLat, store.mapLng)
+      ) {
+        return null
+      }
       let distanceKm: number | null = null
-      const hasStoreGeo = store.mapLat != null && store.mapLng != null
-      if (hasCustomerGeo && hasStoreGeo) {
-        distanceKm = haversineDistanceKm({
+      const hasStoreGeo =
+        store.mapLat != null &&
+        store.mapLng != null &&
+        isWithinPakistan(store.mapLat, store.mapLng)
+      if (deliveryType !== 'pickup' && (!hasCustomerGeo || !hasStoreGeo)) {
+        return null
+      }
+
+      if (deliveryType !== 'pickup' && hasCustomerGeo && hasStoreGeo) {
+        distanceKm = await getDeliveryDistanceKm({
           fromLat: store.mapLat!,
           fromLng: store.mapLng!,
           toLat: lat!,
@@ -173,10 +259,13 @@ export async function findNearbyStores(input: {
         })
       }
 
-      const maxKm =
+      const configuredMaxKm =
         store.maxDeliveryDistanceKm != null && store.maxDeliveryDistanceKm > 0
           ? store.maxDeliveryDistanceKm
-          : 30
+          : DEFAULT_MAX_DELIVERY_DISTANCE_KM
+
+      const maxKm = Math.min(configuredMaxKm, DEFAULT_MAX_DELIVERY_DISTANCE_KM)
+
       const geoCovers = distanceKm != null && distanceKm <= maxKm
 
       const explicitTextCovers = store.deliveryOptions.some(
@@ -187,15 +276,15 @@ export async function findNearbyStores(input: {
           storeCoversArea(option.deliveryArea, { ...address, line }),
       )
 
-      // Store-level Admin deliveryCities enables confirmed multi-city / nationwide coverage.
-      const storeCitiesCover = storeCoversArea(
-        Array.isArray((store as { deliveryCities?: unknown }).deliveryCities)
-          ? ((store as { deliveryCities?: unknown[] }).deliveryCities ?? []).join(',')
-          : '',
-        { ...address, line },
-      )
+      // Admin-configured cities are explicit coverage, including cities beyond local radius.
+      const configuredDeliveryCities = Array.isArray(store.deliveryCities)
+        ? store.deliveryCities
+            .filter((city): city is string => typeof city === 'string')
+            .join(',')
+        : ''
+      const storeCitiesCover = storeCoversArea(configuredDeliveryCities, { ...address, line })
 
-      // Empty deliveryArea no longer means "serve everyone".
+      // Only explicit nationwide settings count as open-ended coverage.
       const openEndedTextCovers = store.deliveryOptions.some(
         (option) =>
           option.available &&
@@ -215,7 +304,6 @@ export async function findNearbyStores(input: {
       } else {
         covers = explicitTextCovers || storeCitiesCover || openEndedTextCovers
       }
-
       if (!covers) return null
 
       const eligibility = getStoreOrderEligibility(store)
@@ -225,9 +313,15 @@ export async function findNearbyStores(input: {
       }
 
       const option =
-        store.deliveryOptions.find((item) => item.type === deliveryType && item.available) ??
-        store.deliveryOptions.find((item) => item.type !== 'pickup' && item.available) ??
-        null
+        store.deliveryOptions.length === 0
+          ? null
+          : store.deliveryOptions.find(
+              (item) => item.type === deliveryType && item.available,
+            ) ?? null
+
+      if (store.deliveryOptions.length > 0 && !option) {
+        return null
+      }
 
       const charges = calculateCharges(
         0,
@@ -267,13 +361,12 @@ export async function findNearbyStores(input: {
         mapLng: store.mapLng,
         distanceKm,
         deliveryFee: charges.deliveryCharge,
-        etaMinutes: option?.etaMinutes ?? (deliveryType === 'express' ? 30 : deliveryType === 'pickup' ? 20 : 60),
+        etaMinutes: getDeliveryEtaMinutes(deliveryType, distanceKm),
         deliveryArea: option?.deliveryArea ?? '',
         canFulfillAll,
         availability,
       }
-    })
-    .filter((row): row is NonNullable<typeof row> => Boolean(row))
+    }))).filter((row): row is NonNullable<typeof row> => Boolean(row))
     .sort((a, b) => {
       if (a.canFulfillAll !== b.canFulfillAll) return a.canFulfillAll ? -1 : 1
       if (a.distanceKm == null && b.distanceKm == null) return a.name.localeCompare(b.name)
@@ -282,7 +375,7 @@ export async function findNearbyStores(input: {
       return a.distanceKm - b.distanceKm
     })
 
-  // If any nearby store can fill the cart, only list those — don't spam
+  // If any nearby store can fill the cart, only list those â€” don't spam
   // "unavailable here" on every pharmacy that happens to be in range.
   const wantedSkus = input.skus?.length ?? 0
   const fulfillable = wantedSkus > 0 ? rows.filter((row) => row.canFulfillAll) : rows

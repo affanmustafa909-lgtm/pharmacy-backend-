@@ -5,14 +5,25 @@ const PICKUP_FLOW: OrderStatus[] = ['placed', 'preparing', 'ready_for_pickup', '
 const DELIVERY_FLOW: OrderStatus[] = ['placed', 'preparing', 'out_for_delivery', 'delivered']
 
 export function allowedStatusesForDelivery(deliveryType: string): OrderStatus[] {
-  return deliveryType === 'pickup' ? [...PICKUP_FLOW, 'cancelled'] : [...DELIVERY_FLOW, 'cancelled']
+  return deliveryType === 'pickup'
+    ? [...PICKUP_FLOW, 'cancelled']
+    : [...DELIVERY_FLOW, 'delivery_failed', 'cancelled']
 }
 
 export function assertStatusTransition(deliveryType: string, from: OrderStatus, to: OrderStatus) {
   if (from === to) return
   if (to === 'cancelled') {
-    if (from === 'delivered' || from === 'collected' || from === 'cancelled') {
+    if (from === 'delivered' || from === 'collected' || from === 'cancelled' || from === 'delivery_failed') {
       throw new HttpError(400, 'This order cannot be cancelled')
+    }
+    return
+  }
+  if (to === 'delivery_failed') {
+    if (deliveryType === 'pickup') {
+      throw new HttpError(400, 'Delivery failed is not valid for pickup orders')
+    }
+    if (from !== 'out_for_delivery' && from !== 'preparing') {
+      throw new HttpError(400, 'Only active deliveries can be marked as failed')
     }
     return
   }
@@ -20,7 +31,9 @@ export function assertStatusTransition(deliveryType: string, from: OrderStatus, 
   if (!flow.includes(to)) {
     throw new HttpError(400, `Status ${to.replaceAll('_', ' ')} is not valid for ${deliveryType} orders`)
   }
-  if (from === 'cancelled') throw new HttpError(400, 'Cancelled orders cannot change status')
+  if (from === 'cancelled' || from === 'delivery_failed') {
+    throw new HttpError(400, 'Closed orders cannot change status')
+  }
   const fromIndex = flow.indexOf(from)
   const toIndex = flow.indexOf(to)
   if (fromIndex < 0 || toIndex < 0 || toIndex < fromIndex) {

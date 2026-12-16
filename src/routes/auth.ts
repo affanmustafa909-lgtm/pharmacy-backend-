@@ -6,6 +6,8 @@ import multer from 'multer'
 import { z } from 'zod'
 import { checkPassword, hashPassword, signToken } from '../lib/auth.js'
 import { HttpError } from '../lib/http.js'
+import { isWithinPakistan } from '../lib/pakistanBoundary.js'
+import { normalizePakistanPhone, normalizePakistanRegion } from '../lib/pakistanAddress.js'
 import { prisma } from '../lib/prisma.js'
 import { requireAuth } from '../middleware/auth.js'
 import { formatAddressLine, geocodeStructuredAddress } from '../services/geocode.js'
@@ -74,6 +76,7 @@ const profileUpdateSchema = z.object({
   dateOfBirth: z.string().trim().max(30).optional(),
   gender: z.string().trim().max(30).optional(),
   allergies: z.string().trim().max(300).optional(),
+  preferredLanguage: z.enum(['en', 'ur']).optional(),
 })
 
 async function buildUserPayload(user: {
@@ -86,11 +89,14 @@ async function buildUserPayload(user: {
   gender: string
   allergies: string
   profilePhoto: string | null
+  preferredLanguage?: string
   role: 'ADMIN' | 'STAFF' | 'CUSTOMER' | 'RIDER'
   storeId: string | null
   deskRole: 'OWNER' | 'STORE_MANAGER' | 'PHARMACIST' | 'ORDER_STAFF'
   canChangePrice: boolean
   canRefund: boolean
+  canVerifyMedicines?: boolean
+  canModerateProductReviews?: boolean
 }) {
   const access =
     user.role === 'RIDER'
@@ -128,12 +134,15 @@ async function buildUserPayload(user: {
       gender: user.gender,
       allergies: user.allergies,
       profilePhoto: user.profilePhoto,
+      preferredLanguage: user.preferredLanguage === 'ur' ? 'ur' : 'en',
       role: user.role,
       storeId: primaryStoreId,
       deskRole: user.role === 'ADMIN' ? 'OWNER' : user.deskRole,
       assignedStoreIds,
       canChangePrice: user.role === 'ADMIN' ? true : user.canChangePrice,
       canRefund: user.role === 'ADMIN' ? true : user.canRefund,
+      canVerifyMedicines: user.role === 'ADMIN' ? true : (user.canVerifyMedicines ?? false),
+      canModerateProductReviews: user.role === 'ADMIN' ? true : (user.canModerateProductReviews ?? false),
     },
   }
 }
@@ -198,7 +207,8 @@ authRouter.post('/register', async (req, res, next) => {
       },
     }).catch(() => undefined)
 
-    // If address / city details were supplied during sign up, save a default delivery address
+    // Signup address is saved as default only when it is fully verified for Pakistan.
+    // Invalid or incomplete address details must not block customer registration.
     const hasAddressParts = Boolean(
       body.street?.trim() || body.subCity?.trim() || body.city?.trim() || body.country?.trim(),
     )
@@ -209,7 +219,15 @@ authRouter.post('/register', async (req, res, next) => {
       const state = body.state?.trim() || ''
       const country = body.country?.trim() || ''
       const postalCode = body.postalCode?.trim() || ''
-      const line = formatAddressLine({ street, subCity, city, state, postalCode, country })
+      const line = formatAddressLine({
+        street,
+        subCity,
+        city,
+        state,
+        postalCode,
+        country: country || 'Pakistan',
+      })
+
       if (line) {
         const geocoded = await geocodeStructuredAddress({
           street,
@@ -217,25 +235,42 @@ authRouter.post('/register', async (req, res, next) => {
           city,
           state,
           postalCode,
-          country,
+          country: country || 'Pakistan',
           line,
         }).catch(() => null)
-        await prisma.customerAddress.create({
-          data: {
-            customerId: user.id,
-            label: 'Home',
-            line,
-            street: street || geocoded?.street || '',
-            subCity: subCity || geocoded?.subCity || '',
-            city: city || geocoded?.city || '',
-            state: state || geocoded?.state || '',
-            country: country || geocoded?.country || '',
-            postalCode: postalCode || geocoded?.postalCode || '',
-            latitude: geocoded?.latitude ?? null,
-            longitude: geocoded?.longitude ?? null,
-            isDefault: true,
-          },
-        }).catch(() => undefined)
+
+        const normalizedPhone = normalizePakistanPhone(body.phone ?? '')
+        const normalizedRegion = normalizePakistanRegion(state || geocoded?.state || '')
+        const verifiedPakistanPlace = Boolean(
+          geocoded &&
+          geocoded.country.trim().toLowerCase() === 'pakistan' &&
+          isWithinPakistan(geocoded.latitude, geocoded.longitude),
+        )
+
+        if (
+          normalizedPhone &&
+          normalizedRegion &&
+          verifiedPakistanPlace &&
+          (!country || ['pk', 'pak', 'pakistan'].includes(country.toLowerCase()))
+        ) {
+          await prisma.customerAddress.create({
+            data: {
+              customerId: user.id,
+              label: 'Home',
+              line,
+              street: street || geocoded!.street,
+              subCity: subCity || geocoded!.subCity,
+              city: city || geocoded!.city,
+              state: normalizedRegion,
+              country: 'Pakistan',
+              postalCode: postalCode || geocoded!.postalCode,
+              phone: normalizedPhone,
+              latitude: geocoded!.latitude,
+              longitude: geocoded!.longitude,
+              isDefault: true,
+            },
+          }).catch(() => undefined)
+        }
       }
     }
 
@@ -423,18 +458,49 @@ authRouter.post('/change-credentials', requireAuth, async (req, res, next) => {
 
 authRouter.post('/login', async (req, res, next) => {
   try {
-    const body = z.object({
-      email: z.string().email(),
-      password: z.string().min(6),
-    }).parse(req.body)
+    // Rider app shows "Email / Phone" — accept either. Customers still sign in with email.
+    const body = z
+      .object({
+        email: z.string().trim().min(3).max(160).optional(),
+        phone: z.string().trim().min(6).max(40).optional(),
+        password: z.string().min(6),
+      })
+      .refine((value) => Boolean(value.email?.trim() || value.phone?.trim()), {
+        message: 'Enter your email or phone number',
+      })
+      .parse(req.body)
 
-    limit(body.email.toLowerCase())
-    const user = await prisma.user.findUnique({ where: { email: body.email.toLowerCase() } })
+    const email = body.email?.trim().toLowerCase() || ''
+    const phoneRaw = body.phone?.trim() || (!email.includes('@') ? body.email?.trim() || '' : '')
+    const phoneDigits = phoneRaw.replace(/\D/g, '')
+    const identifier = email || phoneRaw
+    limit(identifier.toLowerCase())
+
+    let user =
+      email && email.includes('@')
+        ? await prisma.user.findUnique({ where: { email } })
+        : null
+
+    // Phone lookup is RIDER-only so customer accounts are never matched by phone here.
+    if (!user && phoneDigits.length >= 6) {
+      user = await prisma.user.findFirst({
+        where: {
+          role: 'RIDER',
+          OR: [
+            { phone: phoneRaw },
+            { phone: phoneDigits },
+            { phone: { endsWith: phoneDigits.slice(-10) } },
+          ],
+        },
+        orderBy: { createdAt: 'asc' },
+      })
+    }
+
     if (!user) {
-      throw new HttpError(401, 'No account found. Please sign up first.', 'USER_NOT_FOUND')
+      throw new HttpError(401, 'Account not found.', 'USER_NOT_FOUND')
     }
     if (!(await checkPassword(body.password, user.passwordHash))) {
-      throw new HttpError(401, 'Email or password is incorrect', 'INVALID_CREDENTIALS')
+      throw new HttpError(401, 'Invalid credentials.', 'INVALID_CREDENTIALS')
     }
 
     if (user.role === 'RIDER') {
@@ -442,28 +508,27 @@ authRouter.post('/login', async (req, res, next) => {
         where: { userId: user.id },
       })
 
-      if (!rider) throw new HttpError(403, 'No rider profile found for this account')
+      if (!rider) {
+        throw new HttpError(403, 'Account not found.', 'USER_NOT_FOUND')
+      }
 
       if (rider.approvalStatus === 'pending') {
-        throw new HttpError(
-          403,
-          'Your rider application is pending admin approval. You can sign in after approval.',
-          'RIDER_PENDING',
-        )
+        throw new HttpError(403, 'Application pending approval.', 'RIDER_PENDING')
       }
 
       if (rider.approvalStatus === 'rejected') {
         throw new HttpError(
           403,
           rider.rejectedReason
-            ? `Rider application rejected: ${rider.rejectedReason}`
-            : 'Your rider application was rejected by admin.',
+            ? `Application rejected. ${rider.rejectedReason}`
+            : 'Application rejected.',
           'RIDER_REJECTED',
         )
       }
 
+      // Approved but deactivated or not yet assigned a pharmacy by admin.
       if (!rider.active || !rider.storeId) {
-        throw new HttpError(403, 'Your rider account is not assigned to a pharmacy yet')
+        throw new HttpError(403, 'Account inactive.', 'RIDER_INACTIVE')
       }
     }
 
@@ -483,7 +548,7 @@ authRouter.post('/login', async (req, res, next) => {
   } catch (error) {
     next(
       error instanceof z.ZodError
-        ? new HttpError(400, 'Enter a valid email and password')
+        ? new HttpError(400, error.issues[0]?.message || 'Enter a valid email/phone and password')
         : error,
     )
   }
@@ -608,6 +673,9 @@ authRouter.patch('/me', requireAuth, async (req, res, next) => {
         ...(body.dateOfBirth !== undefined ? { dateOfBirth: body.dateOfBirth } : {}),
         ...(body.gender !== undefined ? { gender: body.gender } : {}),
         ...(body.allergies !== undefined ? { allergies: body.allergies } : {}),
+        ...(body.preferredLanguage !== undefined
+          ? { preferredLanguage: body.preferredLanguage }
+          : {}),
       },
     })
 
@@ -629,14 +697,32 @@ authRouter.patch('/me', requireAuth, async (req, res, next) => {
   }
 })
 
-/** Public list of pharmacies riders can apply for (admin still assigns on approval). */
+/**
+ * Public list of pharmacies riders can prefer during registration.
+ * Preference only — admin still assigns the working store on approval.
+ * Do not require acceptingOrders: registration preference is broader than live checkout.
+ */
+async function listRiderApplyStores() {
+  return prisma.store.findMany({
+    where: { status: 'active' },
+    select: { id: true, name: true, address: true, city: true },
+    orderBy: [{ city: 'asc' }, { name: 'asc' }],
+  })
+}
+
+authRouter.get('/rider/apply-stores', async (_req, res, next) => {
+  try {
+    const stores = await listRiderApplyStores()
+    res.json({ stores })
+  } catch (error) {
+    next(error)
+  }
+})
+
+/** @deprecated Prefer GET /auth/rider/apply-stores — kept for older Rider app builds. */
 authRouter.get('/rider/stores', async (_req, res, next) => {
   try {
-    const stores = await prisma.store.findMany({
-      where: { status: 'active', acceptingOrders: true },
-      select: { id: true, name: true, address: true, city: true },
-      orderBy: { name: 'asc' },
-    })
+    const stores = await listRiderApplyStores()
     res.json({ stores })
   } catch (error) {
     next(error)
@@ -687,6 +773,12 @@ authRouter.post(
       })
       if (!preferredStore) throw new HttpError(400, 'Preferred pharmacy was not found')
 
+      // preferredStoreId is a preference only — do not activate or authorize this store.
+      // Keep storeId as the preference so Admin Rider Management can see it; active stays false
+      // and approvalStatus stays pending until an admin approves and (re)assigns.
+      const preferenceNote = `Preferred pharmacy: ${preferredStore.name} (${preferredStore.id})`
+      const notes = [body.notes?.trim(), preferenceNote].filter(Boolean).join('\n')
+
       const passwordHash = await hashPassword(body.password)
       const user = await prisma.user.create({
         data: {
@@ -695,18 +787,20 @@ authRouter.post(
           name: body.name,
           phone: body.phone,
           role: 'RIDER',
-          storeId: preferredStore.id,
+          // No operational store until admin approval assigns one.
+          storeId: null,
         },
       })
 
       const rider = await prisma.rider.create({
         data: {
           userId: user.id,
+          // Preference visible in admin list via store relation; not operational until approved+active.
           storeId: preferredStore.id,
           name: body.name,
           phone: body.phone,
           vehicle: body.vehicle?.trim() || 'Bike',
-          notes: body.notes ?? '',
+          notes,
           active: false,
           isPrimary: false,
           approvalStatus: 'pending',

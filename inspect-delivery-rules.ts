@@ -1,34 +1,40 @@
-﻿import "dotenv/config";
-import { prisma } from "./src/lib/prisma.js";
+import { PrismaClient } from "@prisma/client";
 
-const main = async () => {
+const prisma = new PrismaClient();
+
+try {
   const stores = await prisma.store.findMany({
     select: {
       id: true,
       name: true,
       city: true,
-      maxDeliveryDistanceKm: true,
       chargeRules: {
-        where: { kind: "DELIVERY" },
-        orderBy: [
-          { deliveryType: "asc" },
-          { minDistanceKm: "asc" }
-        ],
+        where: { kind: "DELIVERY", active: true },
         select: {
           id: true,
           label: true,
+          mode: true,
+          amount: true,
           deliveryType: true,
           minDistanceKm: true,
-          maxDistanceKm: true,
-          amount: true,
-          perKmRate: true,
-          active: true
+          maxDistanceKm: true
         }
       }
     }
   });
 
-  console.log(JSON.stringify(stores, null, 2));
-};
-
-main().finally(() => prisma.$disconnect());
+  for (const store of stores) {
+    console.log("\nSTORE:", store.name, "| CITY:", store.city);
+    console.table(store.chargeRules.map(rule => ({
+      id: rule.id,
+      type: rule.deliveryType,
+      label: rule.label,
+      mode: rule.mode,
+      amount: String(rule.amount),
+      minKm: rule.minDistanceKm,
+      maxKm: rule.maxDistanceKm
+    })));
+  }
+} finally {
+  await prisma.$disconnect();
+}

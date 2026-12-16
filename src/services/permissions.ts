@@ -8,6 +8,8 @@ export type StoreAccess = {
   deskRole: DeskRole
   canChangePrice: boolean
   canRefund: boolean
+  canVerifyMedicines: boolean
+  canModerateProductReviews: boolean
 }
 
 export async function loadStoreAccess(user: AuthUser): Promise<StoreAccess[]> {
@@ -21,6 +23,8 @@ export async function loadStoreAccess(user: AuthUser): Promise<StoreAccess[]> {
       deskRole: 'OWNER' as const,
       canChangePrice: true,
       canRefund: true,
+      canVerifyMedicines: true,
+      canModerateProductReviews: true,
     }))
   }
   const assignments = await prisma.storeAssignment.findMany({
@@ -34,6 +38,8 @@ export async function loadStoreAccess(user: AuthUser): Promise<StoreAccess[]> {
       deskRole: item.deskRole,
       canChangePrice: item.canChangePrice,
       canRefund: item.canRefund,
+      canVerifyMedicines: item.canVerifyMedicines,
+      canModerateProductReviews: item.canModerateProductReviews,
     }))
 }
 
@@ -43,10 +49,39 @@ export async function accessibleStoreIds(user: AuthUser): Promise<string[] | nul
   return access.map((item) => item.storeId)
 }
 
+export function assertSuperAdmin(user: AuthUser, message = 'Super Admin access is required') {
+  if (user.role !== 'ADMIN') {
+    throw new HttpError(403, message)
+  }
+}
+
+export async function resolveAuthorizedStores(
+  user: AuthUser,
+  requestedStoreId?: string | null,
+): Promise<string[] | null> {
+  const s = (requestedStoreId ?? '').trim()
+  if (s && s !== 'all') {
+    await assertStoreAccess(user, s)
+    return [s]
+  }
+  const allowed = await accessibleStoreIds(user)
+  if (allowed === null) return null
+  if (allowed.length === 0) {
+    throw new HttpError(403, 'No pharmacy branch is assigned to this account')
+  }
+  return allowed
+}
+
 export async function assertStoreAccess(
   user: AuthUser,
   storeId: string,
-  options?: { roles?: DeskRole[]; requirePrice?: boolean; requireRefund?: boolean; allowDraft?: boolean },
+  options?: {
+    roles?: DeskRole[]
+    requirePrice?: boolean
+    requireRefund?: boolean
+    requireModerateProductReviews?: boolean
+    allowDraft?: boolean
+  },
 ) {
   if (user.role === 'ADMIN') {
     const store = await prisma.store.findUnique({ where: { id: storeId } })
@@ -57,6 +92,8 @@ export async function assertStoreAccess(
       deskRole: 'OWNER' as DeskRole,
       canChangePrice: true,
       canRefund: true,
+      canVerifyMedicines: true,
+      canModerateProductReviews: true,
     }
   }
 
@@ -75,11 +112,82 @@ export async function assertStoreAccess(
   if (options?.requireRefund && !assignment.canRefund) {
     throw new HttpError(403, 'Refunds require explicit permission')
   }
+  if (
+    options?.requireModerateProductReviews &&
+    assignment.deskRole !== 'OWNER' &&
+    (!canReviewPrescriptions(assignment.deskRole) || !assignment.canModerateProductReviews)
+  ) {
+    throw new HttpError(403, 'Product review moderation permission is required for this action')
+  }
   return {
     storeId: assignment.storeId,
     deskRole: assignment.deskRole,
     canChangePrice: assignment.canChangePrice,
     canRefund: assignment.canRefund,
+    canVerifyMedicines: assignment.canVerifyMedicines,
+    canModerateProductReviews: assignment.canModerateProductReviews,
+  }
+}
+
+export async function assertCanVerifyMedicines(userId: string, role: string) {
+  if (role === 'ADMIN') return
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: {
+      deskRole: true,
+      canVerifyMedicines: true,
+      assignments: {
+        include: { store: { select: { status: true } } },
+      },
+    },
+  })
+  if (!user) {
+    throw new HttpError(403, 'Your role cannot verify medicines')
+  }
+  const activeAssignments = user.assignments.filter((a) => a.store.status !== 'archived')
+  const hasAssignmentPermission =
+    activeAssignments.length > 0
+      ? activeAssignments.some(
+          (a) =>
+            a.deskRole === 'OWNER' ||
+            (canReviewPrescriptions(a.deskRole) && a.canVerifyMedicines),
+        )
+      : user.deskRole === 'OWNER' ||
+        (canReviewPrescriptions(user.deskRole) && user.canVerifyMedicines)
+
+  if (!hasAssignmentPermission) {
+    throw new HttpError(403, 'Medicine verification permission is required for this action')
+  }
+}
+
+export async function assertCanModerateProductReviews(userId: string, role: string) {
+  if (role === 'ADMIN') return
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: {
+      deskRole: true,
+      canModerateProductReviews: true,
+      assignments: {
+        include: { store: { select: { status: true } } },
+      },
+    },
+  })
+  if (!user) {
+    throw new HttpError(403, 'Your role cannot moderate product reviews')
+  }
+  const activeAssignments = user.assignments.filter((a) => a.store.status !== 'archived')
+  const hasPermission =
+    activeAssignments.length > 0
+      ? activeAssignments.some(
+          (a) =>
+            a.deskRole === 'OWNER' ||
+            (canReviewPrescriptions(a.deskRole) && a.canModerateProductReviews),
+        )
+      : user.deskRole === 'OWNER' ||
+        (canReviewPrescriptions(user.deskRole) && user.canModerateProductReviews)
+
+  if (!hasPermission) {
+    throw new HttpError(403, 'Product review moderation permission is required for this action')
   }
 }
 

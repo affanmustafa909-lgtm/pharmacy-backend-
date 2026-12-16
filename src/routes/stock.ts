@@ -6,6 +6,7 @@ import { prisma } from '../lib/prisma.js'
 import { assertValidExpiry, daysLeft, isExpired, normalizeExpiry } from '../lib/expiry.js'
 import { requireAuth, requireRole } from '../middleware/auth.js'
 import { assertStoreAccess } from '../services/permissions.js'
+import { dec2, postStockAdjustmentJournal } from '../services/accounting.js'
 
 export const stockRouter = Router()
 stockRouter.use(requireAuth, requireRole('ADMIN', 'STAFF'))
@@ -177,8 +178,15 @@ stockRouter.post('/:productId/adjust', async (req, res, next) => {
           })
           if (result.count !== 1) throw new HttpError(409, 'Stock changed, please try again')
 
+          let resolvedCost = body.unitCost ?? (product.costPrice != null ? Number(product.costPrice) : 0)
           if (body.batchNumber) {
             if (delta < 0) {
+              const existingBatch = await tx.inventoryBatch.findFirst({
+                where: { productId: product.id, batchNumber: body.batchNumber },
+              })
+              if (body.unitCost == null && existingBatch?.unitCost != null) {
+                resolvedCost = Number(existingBatch.unitCost)
+              }
               const r = await tx.inventoryBatch.updateMany({
                 where: { productId: product.id, batchNumber: body.batchNumber, quantity: { gte: -delta } },
                 data: { quantity: { decrement: -delta } },
@@ -189,7 +197,13 @@ stockRouter.post('/:productId/adjust', async (req, res, next) => {
                 where: { productId: product.id, batchNumber: body.batchNumber },
               })
               if (batch) {
-                await tx.inventoryBatch.update({ where: { id: batch.id }, data: { quantity: { increment: delta } } })
+                await tx.inventoryBatch.update({
+                  where: { id: batch.id },
+                  data: {
+                    quantity: { increment: delta },
+                    ...(body.unitCost != null ? { unitCost: dec2(body.unitCost) } : {}),
+                  },
+                })
               } else {
                 if (!body.expiry) throw new HttpError(400, 'Expiry is required for a new batch')
                 assertValidExpiry(product.name, body.expiry)
@@ -200,13 +214,14 @@ stockRouter.post('/:productId/adjust', async (req, res, next) => {
                     batchNumber: body.batchNumber,
                     quantity: delta,
                     expiry: normalizeExpiry(body.expiry) ?? body.expiry,
+                    ...(resolvedCost > 0 ? { unitCost: dec2(resolvedCost) } : {}),
                   },
                 })
               }
             }
           }
 
-          await tx.stockMovement.create({
+          const mv = await tx.stockMovement.create({
             data: {
               productId: product.id,
               storeId: product.storeId,
@@ -215,10 +230,22 @@ stockRouter.post('/:productId/adjust', async (req, res, next) => {
               note: body.note,
               userId: req.user!.id,
               batchNumber: body.batchNumber ?? '',
-              unitCost: body.unitCost,
+              unitCost: resolvedCost > 0 ? dec2(resolvedCost) : body.unitCost,
               requestId: body.requestId,
             },
           })
+
+          if (resolvedCost > 0) {
+            await postStockAdjustmentJournal(tx, {
+              storeId: product.storeId,
+              movementId: mv.id,
+              productName: product.name,
+              reason: body.reason,
+              totalCost: dec2(resolvedCost * Math.abs(delta)),
+              isIncrease: delta > 0,
+              userId: req.user!.id,
+            })
+          }
 
           if (body.reason === 'damage' || body.reason === 'expiry') {
             await tx.auditLog.create({

@@ -112,7 +112,7 @@ function mapPrescription(item: {
     medicineName: item.medicineName,
     prescriber: item.prescriber,
     quantity: item.quantity,
-    // Authenticated download path — public /uploads/prescriptions is blocked.
+    // Authenticated download path â€” public /uploads/prescriptions is blocked.
     imageUrl: item.imageUrl ? `/prescriptions/${encodeURIComponent(item.number)}/image` : '',
     imageHash: item.imageHash ?? '',
     imageReadable: item.imageReadable ?? true,
@@ -388,7 +388,7 @@ prescriptionRouter.post('/:number/replace-image', (req, res, next) => {
       }
       const filePath = path.join(uploadDir, req.file.filename)
       // Always hash the saved file; never trust a client-supplied hash.
-      // Always replace OCR with text from this same upload request — never keep stale OCR from a prior photo.
+      // Always replace OCR with text from this same upload request â€” never keep stale OCR from a prior photo.
       const imageHash = hashFile(filePath)
       const scannedText = String(req.body.scannedText ?? '').trim()
       const detected = parseDetected(req.body.detectedDetails)

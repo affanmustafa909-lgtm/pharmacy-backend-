@@ -208,7 +208,7 @@ test('CUSTOMER pharmacy chat creates store-scoped threads and isolates history',
   createdThreadIds.push(otherThread.id)
 })
 
-test('AI chat returns unavailable without provider and redirects clinical questions', async () => {
+test('AI chat uses local assistant without provider and redirects clinical questions', async () => {
   const previousProvider = process.env.AI_PROVIDER
   const previousOpenAi = process.env.OPENAI_API_KEY
   const previousAiKey = process.env.AI_API_KEY
@@ -234,9 +234,11 @@ test('AI chat returns unavailable without provider and redirects clinical questi
       body: { message: 'Hello Hera' },
     })
     assert.equal(plain.status, 200)
-    const plainBody = plain.body as { available: boolean; reply: string }
-    assert.equal(plainBody.available, false)
-    assert.match(plainBody.reply, /unavailable|not configured/i)
+    const plainBody = plain.body as { available: boolean; provider: string | null; reply: string }
+    assert.equal(plainBody.available, true)
+    assert.equal(plainBody.provider, 'local')
+    assert.match(plainBody.reply, /catalog|order|pharmacist/i)
+    assert.doesNotMatch(plainBody.reply, /not configured/i)
   } finally {
     if (previousProvider == null) delete process.env.AI_PROVIDER
     else process.env.AI_PROVIDER = previousProvider

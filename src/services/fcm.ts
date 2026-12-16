@@ -1,7 +1,15 @@
 import { prisma } from '../lib/prisma.js'
 
-type PushPayload = {
+type RiderPushPayload = {
   riderId: string
+  notificationId: string
+  title: string
+  body: string
+  data?: Record<string, unknown>
+}
+
+type CustomerPushPayload = {
+  customerId: string
   notificationId: string
   title: string
   body: string
@@ -92,42 +100,31 @@ function stringifyData(data?: Record<string, unknown>) {
   return out
 }
 
-/**
- * Sends FCM to all registered rider device tokens.
- * No-ops when Firebase Admin credentials are not configured.
- * Stale tokens are removed automatically.
- */
-export async function sendRiderPush(input: PushPayload) {
+async function sendMulticast(input: {
+  tokens: string[]
+  title: string
+  body: string
+  data: Record<string, string>
+  channelId: string
+  sound?: string
+}) {
   const msg = await getMessaging()
-  if (!msg) return { sent: 0, skipped: true as const, reason: disabledReason }
-
-  const tokens = await prisma.riderDeviceToken.findMany({
-    where: { riderId: input.riderId },
-    select: { token: true },
-  })
-  if (!tokens.length) return { sent: 0, skipped: false as const }
-
-  const data = {
-    ...stringifyData(input.data),
-    notificationId: input.notificationId,
-    type: String(input.data?.type ?? 'order'),
-  }
+  if (!msg) return { sent: 0, skipped: true as const, reason: disabledReason, stale: [] as string[] }
+  if (!input.tokens.length) return { sent: 0, skipped: false as const, stale: [] as string[] }
 
   const response = await msg.sendEachForMulticast({
-    tokens: tokens.map((row) => row.token),
+    tokens: input.tokens,
     notification: {
       title: input.title,
       body: input.body,
     },
-    data,
+    data: input.data,
     android: {
       priority: 'high',
       notification: {
-        // Must match Rider App Notifee channel (`hera_rider_orders_v3`).
-        // Custom sound: android/app/src/main/res/raw/rider_notify.wav
-        channelId: 'hera_rider_orders_v3',
-        sound: 'rider_notify',
-        defaultSound: false,
+        channelId: input.channelId,
+        sound: input.sound || 'default',
+        defaultSound: !input.sound || input.sound === 'default',
         notificationCount: 1,
       },
     },
@@ -142,16 +139,82 @@ export async function sendRiderPush(input: PushPayload) {
       code.includes('invalid-registration-token') ||
       code.includes('invalid-argument')
     ) {
-      stale.push(tokens[index]!.token)
+      stale.push(input.tokens[index]!)
     }
   })
-  if (stale.length) {
-    await prisma.riderDeviceToken.deleteMany({ where: { token: { in: stale } } })
-  }
 
   return {
     sent: response.successCount,
     failed: response.failureCount,
     skipped: false as const,
+    stale,
+  }
+}
+
+/**
+ * Sends FCM to all registered rider device tokens.
+ * No-ops when Firebase Admin credentials are not configured.
+ * Stale tokens are removed automatically.
+ */
+export async function sendRiderPush(input: RiderPushPayload) {
+  const tokens = await prisma.riderDeviceToken.findMany({
+    where: { riderId: input.riderId },
+    select: { token: true },
+  })
+  const data = {
+    ...stringifyData(input.data),
+    notificationId: input.notificationId,
+    type: String(input.data?.type ?? 'order'),
+  }
+  const result = await sendMulticast({
+    tokens: tokens.map((row) => row.token),
+    title: input.title,
+    body: input.body,
+    data,
+    // Must match Rider App Notifee channel (`hera_rider_orders_v3`).
+    channelId: 'hera_rider_orders_v3',
+    sound: 'rider_notify',
+  })
+  if (result.stale.length) {
+    await prisma.riderDeviceToken.deleteMany({ where: { token: { in: result.stale } } })
+  }
+  return {
+    sent: result.sent,
+    failed: result.failed,
+    skipped: result.skipped,
+    reason: result.reason,
+  }
+}
+
+/**
+ * Sends FCM to registered customer device tokens.
+ * Reuses the same Firebase Admin credentials as rider push — no second system.
+ */
+export async function sendCustomerPush(input: CustomerPushPayload) {
+  const tokens = await prisma.customerDeviceToken.findMany({
+    where: { customerId: input.customerId },
+    select: { token: true },
+  })
+  const data = {
+    ...stringifyData(input.data),
+    notificationId: input.notificationId,
+    type: String(input.data?.type ?? 'order'),
+  }
+  const result = await sendMulticast({
+    tokens: tokens.map((row) => row.token),
+    title: input.title,
+    body: input.body,
+    data,
+    channelId: 'hera_customer_orders_v1',
+    sound: 'default',
+  })
+  if (result.stale.length) {
+    await prisma.customerDeviceToken.deleteMany({ where: { token: { in: result.stale } } })
+  }
+  return {
+    sent: result.sent,
+    failed: result.failed,
+    skipped: result.skipped,
+    reason: result.reason,
   }
 }

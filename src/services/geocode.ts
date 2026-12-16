@@ -127,9 +127,10 @@ export async function searchPlaces(
   const q = query.trim()
   if (q.length < 2) return []
 
-  const country = options?.countryCodes?.trim()
-    ? `&countrycodes=${encodeURIComponent(options.countryCodes.trim())}`
-    : ''
+  const requestedCountry = options?.countryCodes?.trim().toLowerCase()
+  if (requestedCountry && requestedCountry !== 'pk') return []
+
+  const country = '&countrycodes=pk'
   const url = nominatimUrl(
     `/search?format=jsonv2&addressdetails=1&limit=${Math.min(limit, 10)}&q=${encodeURIComponent(q)}${country}`,
   )
@@ -164,9 +165,11 @@ export async function reverseGeocode(lat: number, lng: number): Promise<Geocoded
   }
 }
 
-function resolveCountryCodes(_country?: string) {
-  // Hera Pharmacy operates in Pakistan only — always bias geocoding to PK.
-  return 'pk'
+function resolveCountryCodes(country?: string): 'pk' | null {
+  const value = String(country ?? '').trim().toLowerCase()
+  if (!value) return 'pk'
+  if (['pk', 'pak', 'pakistan'].includes(value) || value.includes('pakistan')) return 'pk'
+  return null
 }
 
 export async function geocodeStructuredAddress(parts: {
@@ -179,6 +182,8 @@ export async function geocodeStructuredAddress(parts: {
   line?: string
 }): Promise<GeocodedPlace | null> {
   const countryCodes = resolveCountryCodes(parts.country)
+  if (!countryCodes) return null
+
   const biasedLine =
     countryCodes === 'pk' && parts.line && !/pakistan|karachi|lahore|islamabad/i.test(parts.line)
       ? `${parts.line}, Pakistan`

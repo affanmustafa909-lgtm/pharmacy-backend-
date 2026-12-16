@@ -197,6 +197,7 @@ async function main() {
       role: 'STAFF',
       deskRole: 'PHARMACIST',
       storeId: stores.CTY.id,
+      canVerifyMedicines: true,
       passwordHash: await hashPassword(staffPassword),
       city: '',
     },
@@ -204,6 +205,7 @@ async function main() {
       role: 'STAFF',
       deskRole: 'PHARMACIST',
       storeId: stores.CTY.id,
+      canVerifyMedicines: true,
       passwordHash: await hashPassword(staffPassword),
     },
   })
@@ -256,11 +258,15 @@ async function main() {
         deskRole: 'OWNER',
         canChangePrice: true,
         canRefund: true,
+        canVerifyMedicines: true,
+        canModerateProductReviews: true,
       },
       update: {
         deskRole: 'OWNER',
         canChangePrice: true,
         canRefund: true,
+        canVerifyMedicines: true,
+        canModerateProductReviews: true,
       },
     })
   }
@@ -270,8 +276,9 @@ async function main() {
       userId: leo.id,
       storeId: stores.CTY.id,
       deskRole: 'PHARMACIST',
+      canVerifyMedicines: true,
     },
-    update: { deskRole: 'PHARMACIST' },
+    update: { deskRole: 'PHARMACIST', canVerifyMedicines: true },
   })
   await prisma.storeAssignment.upsert({
     where: { userId_storeId: { userId: nina.id, storeId: stores.NEW.id } },

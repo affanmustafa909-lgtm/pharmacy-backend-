@@ -1,4 +1,4 @@
-
+﻿
 import { Router } from 'express'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -13,6 +13,7 @@ import { resolveUploadPath, sendPrivateFile } from '../lib/privateUpload.js'
 import { prisma } from '../lib/prisma.js'
 import { requireAuth, requireRole } from '../middleware/auth.js'
 import { dec, money } from '../services/money.js'
+import { dec2, postCodReconcileJournal } from '../services/accounting.js'
 import {
   getActiveCurrencyConfig,
   invalidateCurrencyCache,
@@ -22,7 +23,11 @@ import {
 import { normalizeMobileConfig } from '../services/mobileConfig.js'
 import { listAdminCodSubmissions, reconcileCodSubmission } from '../services/codCash.js'
 import { assertOtpReadyForDelivery } from '../services/deliveryOtp.js'
-import { assertProofReadyForDelivery, resolveProofFile } from '../services/deliveryProof.js'
+import {
+  assertProofReadyForDelivery,
+  countPodEvidence,
+  resolveProofFile,
+} from '../services/deliveryProof.js'
 import {
   notifyCustomer,
   notifyRiderInbox,
@@ -32,6 +37,7 @@ import { assertStatusTransition } from '../services/orderStatus.js'
 import {
   accessibleStoreIds,
   assertStoreAccess,
+  assertSuperAdmin,
   canManageOrders,
   canReviewPrescriptions,
   writeAudit,
@@ -90,6 +96,7 @@ const productInput = z.object({
   published: z.boolean().optional(),
   lowStockAlerts: z.boolean().optional(),
   imageUrl: z.string().max(500).optional(),
+  medicineId: z.string().trim().min(1).optional(),
 })
 
 const chargeInput = z.object({
@@ -299,6 +306,7 @@ adminRouter.get('/categories', async (req, res, next) => {
 
 adminRouter.post('/categories', async (req, res, next) => {
   try {
+    assertSuperAdmin(req.user!, 'Only Super Admin can create categories')
     const body = z.object({ name: z.string().trim().min(1).max(80) }).parse(req.body)
     const created = await prisma.category.upsert({
       where: { name: body.name },
@@ -313,6 +321,7 @@ adminRouter.post('/categories', async (req, res, next) => {
 
 adminRouter.patch('/categories/:id', async (req, res, next) => {
   try {
+    assertSuperAdmin(req.user!, 'Only Super Admin can update categories')
     const body = z.object({ name: z.string().trim().min(1).max(80) }).parse(req.body)
     const existing = await prisma.category.findUnique({ where: { id: req.params.id } })
     if (!existing) throw new HttpError(404, 'Category not found')
@@ -332,6 +341,7 @@ adminRouter.patch('/categories/:id', async (req, res, next) => {
 
 adminRouter.delete('/categories/:id', async (req, res, next) => {
   try {
+    assertSuperAdmin(req.user!, 'Only Super Admin can delete categories')
     const existing = await prisma.category.findUnique({ where: { id: req.params.id } })
     if (!existing) throw new HttpError(404, 'Category not found')
     await prisma.product.updateMany({
@@ -360,6 +370,7 @@ adminRouter.get('/companies', async (req, res, next) => {
 
 adminRouter.post('/companies', async (req, res, next) => {
   try {
+    assertSuperAdmin(req.user!, 'Only Super Admin can manage companies')
     const body = z
       .object({
         name: z.string().trim().min(1).max(80),
@@ -379,6 +390,7 @@ adminRouter.post('/companies', async (req, res, next) => {
 
 adminRouter.patch('/companies/:id', async (req, res, next) => {
   try {
+    assertSuperAdmin(req.user!, 'Only Super Admin can manage companies')
     const body = z
       .object({
         name: z.string().trim().min(1).max(80).optional(),
@@ -408,6 +420,7 @@ adminRouter.patch('/companies/:id', async (req, res, next) => {
 
 adminRouter.delete('/companies/:id', async (req, res, next) => {
   try {
+    assertSuperAdmin(req.user!, 'Only Super Admin can manage companies')
     const existing = await prisma.company.findUnique({ where: { id: req.params.id } })
     if (!existing) throw new HttpError(404, 'Company not found')
     await prisma.product.updateMany({
@@ -459,6 +472,11 @@ adminRouter.post('/products', async (req, res, next) => {
     const barcode = await normalizeBarcode(body.barcode)
     await assertBarcodeAvailable({ storeId: body.storeId, barcode })
 
+    if (body.medicineId) {
+      const medicine = await prisma.medicine.findUnique({ where: { id: body.medicineId } })
+      if (!medicine) throw new HttpError(400, 'Medicine identity not found')
+    }
+
     const created = await prisma.product.create({
       data: {
         storeId: body.storeId,
@@ -471,6 +489,7 @@ adminRouter.post('/products', async (req, res, next) => {
         category: categoryName,
         categoryId,
         companyId,
+        medicineId: body.medicineId || null,
         price: dec(body.price),
         unitLabel: body.unitLabel || '1 unit',
         stock: body.stock,
@@ -643,7 +662,7 @@ adminRouter.patch('/products/:id', async (req, res, next) => {
         actorId: req.user!.id,
         storeId: existing.storeId,
         action: 'stock.edit',
-        detail: `${existing.name}: stock ${existing.stock} → ${patch.stock}`,
+                detail: `${existing.name}: stock ${existing.stock} -> ${patch.stock}`,
         meta: { sku: existing.sku, from: existing.stock, to: patch.stock },
       })
     }
@@ -652,7 +671,7 @@ adminRouter.patch('/products/:id', async (req, res, next) => {
         actorId: req.user!.id,
         storeId: existing.storeId,
         action: 'product.price',
-        detail: `${existing.name}: price ${oldPrice} → ${patch.price}`,
+                detail: `${existing.name}: price ${oldPrice} -> ${patch.price}`,
         meta: { sku: existing.sku, from: oldPrice, to: patch.price },
       })
     }
@@ -1504,7 +1523,7 @@ adminRouter.post('/riders', async (req, res, next) => {
     await prisma.notice
       .create({
         data: {
-          title: requireApproval ? 'Rider created — pending approval' : 'Rider created',
+          title: requireApproval ? 'Rider created â€” pending approval' : 'Rider created',
           body: requireApproval
             ? `${created.name} was added by admin and waits for approval before delivering.`
             : `${created.name} was added and approved for the assigned pharmacy.`,
@@ -1664,10 +1683,15 @@ adminRouter.post('/orders/:number/status', async (req, res, next) => {
     assertStatusTransition(order.deliveryType, order.status, body.status)
 
     // Same delivery-completion gates as the rider deliver path (env-driven).
-    // No undocumented admin bypass — incomplete OTP/POD must be completed first.
+    // No undocumented admin bypass â€” incomplete OTP/POD must be completed first.
     if (body.status === 'delivered' && order.deliveryType !== 'pickup') {
       assertOtpReadyForDelivery(order)
-      assertProofReadyForDelivery(order.id, order.deliveryProofs.length)
+      const evidence = await countPodEvidence(order.id)
+      assertProofReadyForDelivery(order.id, evidence.total, {
+        photo: evidence.photo,
+        signature: evidence.signature,
+        gpsVerified: evidence.gpsVerified,
+      })
     }
 
     if (
@@ -1734,7 +1758,7 @@ adminRouter.post('/orders/:number/status', async (req, res, next) => {
     await prisma.orderActivity.create({
       data: {
         orderId: order.id,
-        label: `Status â†’ ${body.status.replaceAll('_', ' ')}`,
+                label: `Status: ${body.status.replaceAll('_', ' ')}`,
         detail: body.cancelReason || body.refundReason || '',
         actor: req.user!.name,
       },
@@ -1894,7 +1918,7 @@ adminRouter.post('/orders/:number/assign-rider', async (req, res, next) => {
       userId: rider.userId,
       type: 'order',
       title: previousRiderId ? 'Order reassigned to you' : 'New delivery order',
-      body: `${order.number} at ${order.store.name} — confirm, pick up the medicine, then deliver to the customer.`,
+      body: `${order.number} at ${order.store.name} â€” confirm, pick up the medicine, then deliver to the customer.`,
       data: {
         orderNumber: order.number,
         storeId: order.storeId,
@@ -2006,7 +2030,7 @@ adminRouter.get('/delivery-exceptions', async (req, res, next) => {
           storeId: row.order.storeId,
           riderId: row.order.riderId,
           reportedRiderId: parsed.reportedRiderId,
-          riderName: row.actor || row.order.rider?.name || '—',
+          riderName: row.actor || row.order.rider?.name || 'â€”',
           customerName: row.order.customer.name,
           customerPhone: row.order.customer.phone,
           addressLine: row.order.addressLine,
@@ -2147,11 +2171,22 @@ adminRouter.post('/cod/submissions/:id/reconcile', async (req, res, next) => {
       allowedStoreIds: allowed,
     })
 
+    if (body.action === 'reconcile' && result.amountVerified > 0) {
+      await prisma.$transaction((tx) =>
+        postCodReconcileJournal(tx, {
+          storeId: submission.storeId,
+          submissionId: result.id,
+          amount: dec2(result.amountVerified),
+          userId: req.user!.id,
+        }),
+      )
+    }
+
     await writeAudit({
       actorId: req.user!.id,
       storeId: submission.storeId,
       action: 'cod.reconcile',
-      detail: `${result.reference} · ${result.status}`,
+      detail: `${result.reference} Â· ${result.status}`,
       meta: {
         submissionId: result.id,
         discrepancy: result.discrepancy,
@@ -2180,12 +2215,29 @@ adminRouter.get('/orders/:number/delivery-proofs', async (req, res, next) => {
     await assertStoreAccess(req.user!, order.storeId)
     res.json({
       orderNumber: order.number,
+      deliveryVerification: {
+        otpVerified: Boolean(order.deliveryOtpVerifiedAt),
+        otpVerifiedAt: order.deliveryOtpVerifiedAt?.toISOString() ?? null,
+        deliveredAt: order.deliveredAt?.toISOString() ?? null,
+        podLat: order.podLat ?? null,
+        podLng: order.podLng ?? null,
+        podGpsVerified: order.podGpsVerified,
+        podGpsDistanceM: order.podGpsDistanceM ?? null,
+        deliveryFailedAt: order.deliveryFailedAt?.toISOString() ?? null,
+        deliveryFailReason: order.deliveryFailReason || '',
+      },
       proofs: order.deliveryProofs.map((proof) => ({
         id: proof.id,
+        kind: proof.kind,
         riderId: proof.riderId,
         riderName: proof.rider.name,
         mimeType: proof.mimeType,
         byteSize: proof.byteSize,
+        lat: proof.lat,
+        lng: proof.lng,
+        gpsVerified: proof.gpsVerified,
+        gpsDistanceM: proof.gpsDistanceM,
+        note: proof.note,
         createdAt: proof.createdAt.toISOString(),
       })),
     })
@@ -2359,7 +2411,7 @@ adminRouter.post('/prescriptions/:number/decision', async (req, res, next) => {
       actorId: req.user!.id,
       storeId: prescription.storeId,
       action: 'prescription.review',
-      detail: `${updated.number} â†’ ${body.status}`,
+      detail: `${updated.number} ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ ${body.status}`,
       meta: { verifiedCount: enrichedItems.length },
     })
 
@@ -2447,7 +2499,7 @@ adminRouter.post('/pharmacies', async (req, res, next) => {
       ) {
         throw new HttpError(
           400,
-          'Map pin must be inside Pakistan (lat 23.6–37.2, lng 60.85–77.15), or omitted',
+          'Map pin must be inside Pakistan (lat 23.6â€“37.2, lng 60.85â€“77.15), or omitted',
         )
       }
     }
@@ -2462,25 +2514,43 @@ adminRouter.post('/pharmacies', async (req, res, next) => {
     const status = body.status ?? 'draft'
 
     const deliveryFees = [
-      {
-        type: 'standard',
-        label: 'Standard',
-        fee: body.standardDelivery ?? 3.5,
-        eta: 60,
-      },
-      {
-        type: 'express',
-        label: 'Express',
-        fee: body.expressDelivery ?? 6.5,
-        eta: 30,
-      },
+      { type: 'standard', label: 'Standard', fee: 100, eta: 30 },
+      { type: 'express', label: 'Express', fee: 150, eta: 20 },
+      { type: 'pickup', label: 'Pickup', fee: 0, eta: 20 },
+    ]
+
+    const deliveryChargeRules = [
+      ...[
+        { min: 0, max: 3, standard: 100, express: 150 },
+        { min: 3, max: 5, standard: 150, express: 200 },
+        { min: 5, max: 10, standard: 200, express: 250 },
+        { min: 10, max: 15, standard: 250, express: 300 },
+        { min: 15, max: 30.01, standard: 300, express: 350 },
+      ].flatMap((tier) => [
+        {
+          type: 'standard',
+          label: `Standard delivery (${tier.min}-${tier.max} km)`,
+          amount: tier.standard,
+          minDistanceKm: tier.min,
+          maxDistanceKm: tier.max,
+        },
+        {
+          type: 'express',
+          label: `Express delivery (${tier.min}-${tier.max} km)`,
+          amount: tier.express,
+          minDistanceKm: tier.min,
+          maxDistanceKm: tier.max,
+        },
+      ]),
       {
         type: 'pickup',
-        label: 'Pickup',
-        fee: 0,
-        eta: 20,
+        label: 'Store pickup',
+        amount: 0,
+        minDistanceKm: null,
+        maxDistanceKm: null,
       },
     ]
+
 
     const storeId = await prisma.$transaction(async (tx) => {
       const store = await tx.store.create({
@@ -2491,7 +2561,6 @@ adminRouter.post('/pharmacies', async (req, res, next) => {
         city: body.city ?? '',
         country: body.country?.trim() || 'Pakistan',
         deliveryCities: body.deliveryCities ?? [],
-        maxDeliveryDistanceKm: body.maxDeliveryDistanceKm ?? null,
         openUntil: body.openUntil,
         phone: body.phone ?? '',
         pharmacist: body.pharmacist ?? '',
@@ -2505,6 +2574,7 @@ adminRouter.post('/pharmacies', async (req, res, next) => {
           weeklyHours: body.weeklyHours ?? {},
           mapLat: body.mapLat,
           mapLng: body.mapLng,
+          maxDeliveryDistanceKm: body.maxDeliveryDistanceKm ?? 30,
         },
       })
 
@@ -2519,16 +2589,15 @@ adminRouter.post('/pharmacies', async (req, res, next) => {
       })
 
       await tx.chargeRule.createMany({
-        data: deliveryFees.map((item) => ({
+        data: deliveryChargeRules.map((item) => ({
           storeId: store.id,
           kind: 'DELIVERY' as const,
-          label: `${item.label} delivery`.replace(
-            'Pickup delivery',
-            'Store pickup',
-          ),
+          label: item.label,
           mode: 'FIXED' as const,
-          amount: dec(item.fee),
+          amount: dec(item.amount),
           deliveryType: item.type,
+          minDistanceKm: item.minDistanceKm,
+          maxDistanceKm: item.maxDistanceKm,
           active: true,
         })),
       })
@@ -2541,7 +2610,7 @@ adminRouter.post('/pharmacies', async (req, res, next) => {
           available: true,
           fee: dec(item.fee),
           etaMinutes: item.eta,
-          // Empty until Admin configures served cities/areas — never imply nationwide.
+          // Empty until Admin configures served cities/areas â€” never imply nationwide.
           deliveryArea: '',
         })),
       })
@@ -2745,7 +2814,7 @@ adminRouter.patch('/pharmacies/:id', async (req, res, next) => {
       ) {
         throw new HttpError(
           400,
-          'Map pin must be inside Pakistan (lat 23.6–37.2, lng 60.85–77.15), or cleared',
+          'Map pin must be inside Pakistan (lat 23.6â€“37.2, lng 60.85â€“77.15), or cleared',
         )
       }
     }
@@ -2988,26 +3057,47 @@ adminRouter.get('/audit-log', async (req, res, next) => {
     if (req.user!.role !== 'ADMIN') throw new HttpError(403, 'Audit log is owner-only')
     const storeId = String(req.query.storeId ?? '')
     if (storeId) await assertStoreAccess(req.user!, storeId)
-    // Optional filters: ?action=product (matches product.price, product.update ...), ?from=, ?to=, ?limit=
+    // Optional filters: ?action=product (matches product.price, product.update ...), ?q=, ?page=, ?from=, ?to=, ?limit=
     const action = String(req.query.action ?? '').trim()
+    const q = String(req.query.q ?? '').trim()
     const from = req.query.from ? new Date(String(req.query.from)) : undefined
     const to = req.query.to ? new Date(String(req.query.to)) : undefined
     if ((from && Number.isNaN(from.getTime())) || (to && Number.isNaN(to.getTime()))) {
       throw new HttpError(400, 'Date is not valid')
     }
-    const limit = Math.min(Math.max(Number(req.query.limit) || 200, 1), 500)
+    const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 200)
+    const page = Math.max(1, Math.floor(Number(req.query.page) || 1))
     const allowed = await accessibleStoreIds(req.user!)
-    const items = await prisma.auditLog.findMany({
-      where: {
-        ...(storeId ? { storeId } : allowed ? { storeId: { in: allowed } } : {}),
-        ...(action ? { action: { startsWith: action } } : {}),
-        ...(from || to ? { createdAt: { gte: from, lte: to } } : {}),
-      },
-      include: { actor: true, store: true },
-      orderBy: { createdAt: 'desc' },
-      take: limit,
-    })
+    const where = {
+      ...(storeId ? { storeId } : allowed ? { storeId: { in: allowed } } : {}),
+      ...(action ? { action: { startsWith: action } } : {}),
+      ...(q
+        ? {
+            OR: [
+              { action: { contains: q, mode: 'insensitive' as const } },
+              { detail: { contains: q, mode: 'insensitive' as const } },
+              { actor: { name: { contains: q, mode: 'insensitive' as const } } },
+              { store: { name: { contains: q, mode: 'insensitive' as const } } },
+              { store: { code: { contains: q, mode: 'insensitive' as const } } },
+            ],
+          }
+        : {}),
+      ...(from || to ? { createdAt: { gte: from, lte: to } } : {}),
+    }
+    const [total, items] = await Promise.all([
+      prisma.auditLog.count({ where }),
+      prisma.auditLog.findMany({
+        where,
+        include: { actor: true, store: true },
+        orderBy: { createdAt: 'desc' },
+        skip: (page - 1) * limit,
+        take: limit,
+      }),
+    ])
     res.json({
+      total,
+      page,
+      limit,
       items: items.map((item) => ({
         id: item.id,
         action: item.action,
@@ -3146,19 +3236,24 @@ adminRouter.delete('/reminders/:id', async (req, res, next) => {
 })
 
 /* Admin mobile app configuration */
-adminRouter.get('/mobile-config', async (_req, res) => {
-  const setting = await prisma.setting.findUnique({ where: { id: 'default' } })
-  const promos = await prisma.promoCode.findMany({ orderBy: { code: 'asc' } })
-  res.json({
-    config: normalizeMobileConfig(setting?.mobileConfig, setting?.currency),
-    promos: promos.map((promo) => ({
-      id: promo.id,
-      code: promo.code,
-      label: promo.label,
-      discount: money(promo.discount),
-      active: promo.active,
-    })),
-  })
+adminRouter.get('/mobile-config', async (req, res, next) => {
+  try {
+    assertSuperAdmin(req.user!, 'Only Super Admin can view mobile app content')
+    const setting = await prisma.setting.findUnique({ where: { id: 'default' } })
+    const promos = await prisma.promoCode.findMany({ orderBy: { code: 'asc' } })
+    res.json({
+      config: normalizeMobileConfig(setting?.mobileConfig, setting?.currency),
+      promos: promos.map((promo) => ({
+        id: promo.id,
+        code: promo.code,
+        label: promo.label,
+        discount: money(promo.discount),
+        active: promo.active,
+      })),
+    })
+  } catch (error) {
+    next(error)
+  }
 })
 
 adminRouter.put('/mobile-config', async (req, res, next) => {
@@ -3180,7 +3275,7 @@ adminRouter.put('/mobile-config', async (req, res, next) => {
 
     const currentConfig = normalizeMobileConfig(existing?.mobileConfig, existing?.currency)
     const incoming = body.config as Record<string, unknown>
-    // Currency is owned only by PUT /admin/currency — never overwrite it from Mobile App saves.
+    // Currency is owned only by PUT /admin/currency â€” never overwrite it from Mobile App saves.
     const systemCurrency = normalizeCurrencyCode(existing?.currency)
 
     const incomingTracking =
@@ -3393,7 +3488,7 @@ adminRouter.post('/care/redeem', async (req, res, next) => {
       where: { id: 'default' },
       data: { carePoints: { decrement: points }, rewardValue: Math.max(0, setting.rewardValue - 25) },
     })
-    await prisma.careEvent.create({ data: { title: 'Redeemed · refill reminder batch', dateLabel: 'Today', points: -points } })
+    await prisma.careEvent.create({ data: { title: 'Redeemed - refill reminder batch', dateLabel: 'Today', points: -points } })
     res.status(204).end()
   } catch (error) {
     next(zodFail(error))
@@ -3462,6 +3557,7 @@ adminRouter.put('/currency', async (req, res, next) => {
 
 adminRouter.post('/settings', async (req, res, next) => {
   try {
+    assertSuperAdmin(req.user!, 'Only Super Admin can update global settings')
     const patch = z.object({
       storeName: z.string().trim().min(1).max(80).optional(),
       alertEmail: z.boolean().optional(),
@@ -3562,3 +3658,5 @@ adminRouter.post('/payouts', async (req, res, next) => {
     next(zodFail(error))
   }
 })
+
+

@@ -6,6 +6,13 @@ import { prisma } from '../lib/prisma.js'
 import { assertValidExpiry, isExpired, normalizeExpiry } from '../lib/expiry.js'
 import { requireAuth, requireRole } from '../middleware/auth.js'
 import { assertStoreAccess } from '../services/permissions.js'
+import {
+  dec2,
+  postPurchaseReceiveJournal,
+  postSupplierPaymentJournal,
+  postTransferDispatchJournal,
+  postTransferReceiveJournal,
+} from '../services/accounting.js'
 
 export const purchasingRouter = Router()
 purchasingRouter.use(requireAuth, requireRole('ADMIN', 'STAFF'))
@@ -100,6 +107,7 @@ const invoiceSchema = z.object({
   supplierId: z.string().min(1),
   number: z.string().trim().min(1, 'Invoice number is required').max(60),
   note: z.string().trim().max(240).default(''),
+  taxRate: z.number().min(0).max(35).optional(),
   lines: z.array(lineSchema).min(1, 'Add at least one line'),
 })
 
@@ -140,6 +148,7 @@ purchasingRouter.post(
           supplierId: b.supplierId,
           storeId: b.storeId,
           note: b.note,
+          taxRate: b.taxRate && b.taxRate > 0 ? dec2(b.taxRate) : null,
           createdById: req.user!.id,
           lines: { create: lines },
         },
@@ -212,15 +221,35 @@ purchasingRouter.post(
         return false // already received
       }
       for (const l of inv.lines) {
-        await tx.product.update({ where: { id: l.productId }, data: { stock: { increment: l.quantity } } })
+        const lineUnitCost = Number(l.unitCost)
+        await tx.product.update({
+          where: { id: l.productId },
+          data: { stock: { increment: l.quantity }, costPrice: dec2(lineUnitCost) },
+        })
         const batch = await tx.inventoryBatch.findFirst({
           where: { productId: l.productId, batchNumber: l.batchNumber, expiry: l.expiry },
         })
         if (batch) {
-          await tx.inventoryBatch.update({ where: { id: batch.id }, data: { quantity: { increment: l.quantity } } })
+          const oldQty = Math.max(0, batch.quantity)
+          const oldCost = batch.unitCost != null ? Number(batch.unitCost) : lineUnitCost
+          const nextCost =
+            oldQty + l.quantity > 0
+              ? (oldQty * oldCost + l.quantity * lineUnitCost) / (oldQty + l.quantity)
+              : lineUnitCost
+          await tx.inventoryBatch.update({
+            where: { id: batch.id },
+            data: { quantity: { increment: l.quantity }, unitCost: dec2(nextCost) },
+          })
         } else {
           await tx.inventoryBatch.create({
-            data: { productId: l.productId, storeId: inv.storeId, batchNumber: l.batchNumber, quantity: l.quantity, expiry: l.expiry },
+            data: {
+              productId: l.productId,
+              storeId: inv.storeId,
+              batchNumber: l.batchNumber,
+              quantity: l.quantity,
+              expiry: l.expiry,
+              unitCost: dec2(lineUnitCost),
+            },
           })
         }
         await tx.stockMovement.create({
@@ -237,6 +266,24 @@ purchasingRouter.post(
           },
         })
       }
+      const totalInvoiceCost = inv.lines.reduce((s, l) => s + l.quantity * Number(l.unitCost), 0)
+      const invTaxRate = inv.taxRate ? Number(inv.taxRate) : 0
+      const invTaxAmount =
+        invTaxRate > 0 ? Math.round(totalInvoiceCost * (invTaxRate / 100) * 100) / 100 : 0
+      if (invTaxAmount > 0) {
+        await tx.purchaseInvoice.update({
+          where: { id },
+          data: { taxAmount: dec2(invTaxAmount) },
+        })
+      }
+      await postPurchaseReceiveJournal(tx, {
+        storeId: inv.storeId,
+        invoiceId: id,
+        invoiceNumber: inv.number,
+        totalAmount: totalInvoiceCost,
+        taxAmount: invTaxAmount,
+        userId: req.user!.id,
+      })
       await audit(tx, req.user!.id, inv.storeId, 'purchase.receive', `Invoice ${inv.number} received`, { invoiceId: id })
       return true
     }, TX)
@@ -284,8 +331,16 @@ purchasingRouter.post(
       if (amount > cents(s.balance)) {
         throw new HttpError(400, `Payment is more than the remaining balance (${s.balance})`)
       }
-      await tx.supplierPayment.create({
+      const sp = await tx.supplierPayment.create({
         data: { invoiceId: id, amount: b.amount, receiptRef: b.receiptRef, note: b.note, userId: req.user!.id },
+      })
+      await postSupplierPaymentJournal(tx, {
+        storeId: inv.storeId,
+        paymentId: sp.id,
+        invoiceNumber: inv.number,
+        receiptRef: b.receiptRef,
+        amount: b.amount,
+        userId: req.user!.id,
       })
       await audit(tx, req.user!.id, inv.storeId, 'supplier.payment', `Invoice ${inv.number}: paid ${b.amount}`, {
         receiptRef: b.receiptRef,
@@ -345,6 +400,8 @@ purchasingRouter.post(
           data: { quantity: { decrement: b.quantity } },
         })
         if (bt.count !== 1) throw new HttpError(400, 'Not enough quantity in this batch')
+        const transferUnitCost =
+          batch.unitCost != null ? Number(batch.unitCost) : product.costPrice != null ? Number(product.costPrice) : 0
         const t = await tx.stockTransfer.create({
           data: {
             fromStoreId: b.fromStoreId,
@@ -353,6 +410,7 @@ purchasingRouter.post(
             batchNumber: b.batchNumber,
             expiry: batch.expiry,
             quantity: b.quantity,
+            unitCost: dec2(transferUnitCost),
             requestId: b.requestId,
             dispatchedById: req.user!.id,
           },
@@ -365,9 +423,17 @@ purchasingRouter.post(
             reason: 'transfer_out',
             note: `Transfer ${t.id} to store ${b.toStoreId}`,
             batchNumber: b.batchNumber,
+            unitCost: dec2(transferUnitCost),
             requestId: `tout:${t.id}`,
             userId: req.user!.id,
           },
+        })
+        await postTransferDispatchJournal(tx, {
+          storeId: b.fromStoreId,
+          transferId: t.id,
+          sku: product.sku,
+          totalCost: dec2(transferUnitCost * b.quantity),
+          userId: req.user!.id,
         })
         await audit(tx, req.user!.id, b.fromStoreId, 'transfer.dispatch', `${product.sku} x${b.quantity} -> ${b.toStoreId}`, {
           transferId: t.id,
@@ -416,15 +482,34 @@ purchasingRouter.post(
       }
       if (!dest) throw new HttpError(400, 'This product does not exist in the destination store')
 
-      await tx.product.update({ where: { id: dest.id }, data: { stock: { increment: t.quantity } } })
+      const trfUnitCost =
+        t.unitCost != null ? Number(t.unitCost) : dest.costPrice != null ? Number(dest.costPrice) : 0
+      await tx.product.update({
+        where: { id: dest.id },
+        data: { stock: { increment: t.quantity }, ...(dest.costPrice == null && trfUnitCost > 0 ? { costPrice: dec2(trfUnitCost) } : {}) },
+      })
       const batch = await tx.inventoryBatch.findFirst({
         where: { productId: dest.id, batchNumber: t.batchNumber, expiry: t.expiry },
       })
       if (batch) {
-        await tx.inventoryBatch.update({ where: { id: batch.id }, data: { quantity: { increment: t.quantity } } })
+        const oldQty = Math.max(0, batch.quantity)
+        const oldCost = batch.unitCost != null ? Number(batch.unitCost) : trfUnitCost
+        const nextCost =
+          oldQty + t.quantity > 0 ? (oldQty * oldCost + t.quantity * trfUnitCost) / (oldQty + t.quantity) : trfUnitCost
+        await tx.inventoryBatch.update({
+          where: { id: batch.id },
+          data: { quantity: { increment: t.quantity }, unitCost: dec2(nextCost) },
+        })
       } else {
         await tx.inventoryBatch.create({
-          data: { productId: dest.id, storeId: t.toStoreId, batchNumber: t.batchNumber, quantity: t.quantity, expiry: t.expiry },
+          data: {
+            productId: dest.id,
+            storeId: t.toStoreId,
+            batchNumber: t.batchNumber,
+            quantity: t.quantity,
+            expiry: t.expiry,
+            unitCost: dec2(trfUnitCost),
+          },
         })
       }
       await tx.stockMovement.create({
@@ -435,9 +520,17 @@ purchasingRouter.post(
           reason: 'transfer_in',
           note: `Transfer ${t.id} from store ${t.fromStoreId}`,
           batchNumber: t.batchNumber,
+          unitCost: dec2(trfUnitCost),
           requestId: `tin:${t.id}`,
           userId: req.user!.id,
         },
+      })
+      await postTransferReceiveJournal(tx, {
+        storeId: t.toStoreId,
+        transferId: t.id,
+        sku: t.sku,
+        totalCost: dec2(trfUnitCost * t.quantity),
+        userId: req.user!.id,
       })
       await audit(tx, req.user!.id, t.toStoreId, 'transfer.receive', `${t.sku} x${t.quantity} received`, { transferId: t.id })
       return true

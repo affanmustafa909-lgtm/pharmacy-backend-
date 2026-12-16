@@ -1,0 +1,6 @@
+-- Repair missing rider live GPS columns.
+ALTER TABLE "Rider"
+ADD COLUMN IF NOT EXISTS "lastLat" DOUBLE PRECISION;
+
+ALTER TABLE "Rider"
+ADD COLUMN IF NOT EXISTS "lastLng" DOUBLE PRECISION;

@@ -1,12 +1,20 @@
-import type { ChargeRule, Prisma } from '@prisma/client'
+﻿import type { ChargeRule, Prisma } from '@prisma/client'
 import { calculateCharges, DeliveryRuleConfigurationError, type ChargeRuleInput } from '../domain/charges.js'
 import { getStoreOrderEligibility } from '../domain/storeAvailability.js'
-import { validateDeliveryCity } from '../domain/deliveryArea.js'
+import { DEFAULT_MAX_DELIVERY_DISTANCE_KM, validateDeliveryCity } from '../domain/deliveryArea.js'
 import { isExpired } from '../lib/expiry.js'
 import { HttpError } from '../lib/http.js'
+import { isWithinPakistan } from '../lib/pakistanBoundary.js'
+import {
+  isEligiblePakistanAddress,
+  isPakistanCountry,
+  normalizePakistanPhone,
+  normalizePakistanRegion,
+} from '../lib/pakistanAddress.js'
 import { prisma } from '../lib/prisma.js'
 import { notifyCustomer, notifyRiderInbox } from './notifications.js'
 import { getDeliveryDistanceKm } from './distance.js'
+import { getDeliveryEtaMinutes } from '../domain/deliveryEta.js'
 import { formatAddressLine as formatCustomerLine } from './deliveryAddress.js'
 import { geocodeStructuredAddress } from './geocode.js'
 import { codPayload, isCodPaymentLabel } from './cod.js'
@@ -75,8 +83,25 @@ export async function quoteOrder(input: {
   enforceRx?: boolean
 }) {
   if (!input.items?.length) throw new HttpError(400, 'Cart is empty', 'EMPTY_CART')
-  const store = await prisma.store.findUnique({ where: { id: input.storeId } })
+const store = await prisma.store.findUnique({
+    where: { id: input.storeId },
+    include: { deliveryOptions: true },
+  })
   if (!store) throw new HttpError(404, 'Store not found')
+  // Preserve legacy stores without configured delivery options.
+  if (store.deliveryOptions.length > 0) {
+    const selectedOption = store.deliveryOptions.find(
+      (option) => option.type === input.deliveryType,
+    )
+
+    if (!selectedOption || !selectedOption.available) {
+      throw new HttpError(
+        400,
+        `${input.deliveryType} delivery is currently unavailable at this pharmacy`,
+        'DELIVERY_OPTION_UNAVAILABLE',
+      )
+    }
+  }
   const storeEligibility = getStoreOrderEligibility(store)
   if (!storeEligibility.eligible) {
     throw new HttpError(
@@ -103,7 +128,19 @@ export async function quoteOrder(input: {
       throw new HttpError(400, 'Selected delivery address was not found')
     }
 
-    // Show only what the customer entered — do not append geocoded state/country
+    if (!isPakistanCountry(address.country ?? '')) {
+      throw new HttpError(400, 'Delivery addresses must be within Pakistan')
+    }
+
+    if (!normalizePakistanRegion(address.state ?? '')) {
+      throw new HttpError(400, 'Select a valid Pakistani province or region')
+    }
+
+    if (!address.phone || !normalizePakistanPhone(address.phone)) {
+      throw new HttpError(400, 'Enter a valid Pakistani mobile number')
+    }
+
+    // Show only what the customer entered Ã¢â‚¬â€ do not append geocoded state/country
     // (Nominatim often returns local-script names the user never typed).
     resolvedAddressLine =
       formatCustomerLine({
@@ -129,6 +166,19 @@ export async function quoteOrder(input: {
         line: address.line,
       })
       if (geocoded) {
+        if (
+          geocoded.country?.trim().toLowerCase() !== 'pakistan' ||
+          !isEligiblePakistanAddress({
+            country: 'Pakistan',
+            state: address.state,
+            phone: address.phone,
+            latitude: geocoded.latitude,
+            longitude: geocoded.longitude,
+          })
+        ) {
+          throw new HttpError(400, 'The delivery location could not be verified within Pakistan')
+        }
+
         toLat = geocoded.latitude
         toLng = geocoded.longitude
         await prisma.customerAddress.update({
@@ -150,12 +200,42 @@ export async function quoteOrder(input: {
       )
     }
 
+    if (
+      !isEligiblePakistanAddress({
+        country: address.country,
+        state: address.state,
+        phone: address.phone,
+        latitude: toLat,
+        longitude: toLng,
+      }) ||
+      !isWithinPakistan(store.mapLat, store.mapLng)
+    ) {
+      throw new HttpError(400, 'Delivery and store locations must be within Pakistan')
+    }
+
     deliveryDistanceKm = await getDeliveryDistanceKm({
       fromLat: store.mapLat,
       fromLng: store.mapLng,
       toLat,
       toLng,
     })
+
+    const configuredMaxKm =
+      store.maxDeliveryDistanceKm != null && store.maxDeliveryDistanceKm > 0
+        ? store.maxDeliveryDistanceKm
+        : DEFAULT_MAX_DELIVERY_DISTANCE_KM
+
+    const maxDeliveryKm = Math.min(
+      configuredMaxKm,
+      DEFAULT_MAX_DELIVERY_DISTANCE_KM,
+    )
+
+    if (deliveryDistanceKm > maxDeliveryKm) {
+      throw new HttpError(
+        400,
+        `Delivery is unavailable beyond ${maxDeliveryKm} km from this pharmacy.`,
+      )
+    }
 
     const areaCheck = validateDeliveryCity({
       storeName: store.name,
@@ -334,14 +414,14 @@ export async function placeOrder(input: {
       })
       if (updated.count !== 1) throw new HttpError(409, `${line.product.name} just sold out`)
     }
-    // Never reuse RX numbers after deletes — recycled numbers collide with rider inbox history.
+    // Never reuse RX numbers after deletes â€” recycled numbers collide with rider inbox history.
     const number = await allocateNextOrderNumber(tx)
     for (const line of quoted.lines) {
       const existingMove = await tx.stockMovement.findFirst({
         where: { orderNumber: number, productId: line.product.id, reason: 'order_fulfillment' },
       })
       if (existingMove) continue
-      // Leave userId null for customer checkout â€” stock log is system/order driven, not a desk staff edit.
+      // Leave userId null for customer checkout ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â stock log is system/order driven, not a desk staff edit.
       await tx.stockMovement.create({
         data: {
           productId: line.product.id,
@@ -444,12 +524,12 @@ export async function placeOrder(input: {
       include: { items: true, charges: true, store: true, rider: true, activities: true, customer: true },
     })
 
-    const itemSummary = created.items.map((item) => `${item.name}×${item.quantity}`).join(', ')
+    const itemSummary = created.items.map((item) => `${item.name}Ã—${item.quantity}`).join(', ')
     const customerLabel = created.customer?.name || 'Customer'
     await tx.notice.create({
       data: {
         title: 'Customer App order received',
-        body: `${created.number} from ${customerLabel} at ${created.store.name}: ${itemSummary}. ${input.deliveryType === 'pickup' ? 'Pickup' : 'Delivery'} · ${input.paymentLabel}.`,
+        body: `${created.number} from ${customerLabel} at ${created.store.name}: ${itemSummary}. ${input.deliveryType === 'pickup' ? 'Pickup' : 'Delivery'} Â· ${input.paymentLabel}.`,
         at: 'Just now',
         page: 'orders',
         storeId: created.storeId,
@@ -468,12 +548,25 @@ export async function placeOrder(input: {
   })
 
   if (assignedRider) {
+    await notifyCustomer({
+      customerId: input.customerId,
+      type: 'order',
+      title: 'Rider assigned',
+      body: `${assignedRider.name} has been assigned to deliver your order ${order.number}.`,
+      data: {
+        orderNumber: order.number,
+        riderName: assignedRider.name,
+        status: order.status,
+        kind: 'rider_assigned',
+      },
+    })
+
     await notifyRiderInbox({
       riderId: assignedRider.id,
       userId: assignedRider.userId,
       type: 'order',
       title: 'New delivery order',
-      body: `${order.number} at ${order.store.name} â€” confirm, pick up the medicine, then deliver to the customer.`,
+      body: `${order.number} at ${order.store.name} ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â confirm, pick up the medicine, then deliver to the customer.`,
       data: {
         orderNumber: order.number,
         storeId: order.storeId,
@@ -632,19 +725,46 @@ export function mapOrderDetail(order: {
   deliveryArrivedAt?: Date | null
   deliveryOtpHash?: string | null
   deliveredAt?: Date | null
+  podLat?: number | null
+  podLng?: number | null
+  podGpsVerified?: boolean | null
+  podGpsDistanceM?: number | null
+  deliveryFailedAt?: Date | null
+  deliveryFailReason?: string | null
+  pickupVerifiedAt?: Date | null
+  pickupVerifiedCodeNorm?: string | null
+  pickupVerifiedByRiderId?: string | null
   deliveryProofs?: Array<{
     id: string
+    kind?: string
     createdAt: Date
     mimeType?: string
     byteSize?: number
+    lat?: number | null
+    lng?: number | null
+    gpsVerified?: boolean
+    gpsDistanceM?: number | null
+    note?: string
   }>
   items: Array<{
+    id?: string
     name: string
     sku: string
     unitPrice: Prisma.Decimal
     quantity: number
     lineTotal: Prisma.Decimal
     productId: string | null
+    product?: { imageUrl: string; rackLocation?: string | null; barcode?: string | null } | null
+    productReview?: {
+      id: string
+      rating: number
+      comment: string
+      photos: unknown
+      status: string
+      moderationNotes: string
+      createdAt: Date
+      updatedAt: Date
+    } | null
   }>
   charges?: Array<{
     kind: string
@@ -654,7 +774,14 @@ export function mapOrderDetail(order: {
     rate: Prisma.Decimal
     percentBase: string | null
   }>
-  store: { name: string; address: string; openUntil: string; phone: string }
+  store: {
+    name: string
+    address: string
+    openUntil: string
+    phone: string
+    mapLat?: number | null
+    mapLng?: number | null
+  }
   rider?: { id: string; name: string; phone: string; vehicle: string } | null
   activities?: Array<{ label: string; detail: string; actor: string; createdAt: Date }>
 }) {
@@ -671,6 +798,7 @@ export function mapOrderDetail(order: {
     preparing: 2,
     out_for_delivery: 3,
     delivered: 4,
+    delivery_failed: 4,
     cancelled: 0,
   }
   const completed = (pickup ? pickupRank : deliveryRank)[order.status] ?? 1
@@ -708,13 +836,29 @@ export function mapOrderDetail(order: {
       ...getDeliveryOtpPublicStatus(order),
       proofRequired: process.env.DELIVERY_PROOF_REQUIRED === '1',
       proofCount: order.deliveryProofs?.length ?? 0,
+      photoCount: (order.deliveryProofs ?? []).filter((p) => (p as { kind?: string }).kind !== 'signature' && (p as { kind?: string }).kind !== 'failed_evidence').length,
+      signatureCount: (order.deliveryProofs ?? []).filter((p) => (p as { kind?: string }).kind === 'signature').length,
+      signatureRequired: process.env.DELIVERY_SIGNATURE_REQUIRED !== '0',
+      gpsRequired: process.env.DELIVERY_GPS_REQUIRED !== '0',
+      gpsVerified: Boolean(order.podGpsVerified) || (order.deliveryProofs ?? []).some((p) => (p as { gpsVerified?: boolean }).gpsVerified),
+      podLat: order.podLat ?? null,
+      podLng: order.podLng ?? null,
+      podGpsDistanceM: order.podGpsDistanceM ?? null,
+      deliveryFailedAt: order.deliveryFailedAt?.toISOString() ?? null,
+      deliveryFailReason: order.deliveryFailReason || '',
       deliveredAt: order.deliveredAt?.toISOString() ?? null,
     },
     deliveryProofs: (order.deliveryProofs ?? []).map((proof) => ({
       id: proof.id,
+      kind: (proof as { kind?: string }).kind || 'photo',
       createdAt: proof.createdAt.toISOString(),
       mimeType: proof.mimeType || 'image/jpeg',
       byteSize: proof.byteSize ?? 0,
+      lat: (proof as { lat?: number | null }).lat ?? null,
+      lng: (proof as { lng?: number | null }).lng ?? null,
+      gpsVerified: Boolean((proof as { gpsVerified?: boolean }).gpsVerified),
+      gpsDistanceM: (proof as { gpsDistanceM?: number | null }).gpsDistanceM ?? null,
+      note: (proof as { note?: string }).note || '',
     })),
     addressLine: order.addressLine,
     recipientName: String(order.recipientName ?? '').trim() || null,
@@ -724,6 +868,16 @@ export function mapOrderDetail(order: {
     storeAddress: order.store.address,
     openUntil: order.store.openUntil,
     storePhone: order.store.phone,
+    // Real pharmacy map coords only — never fabricate when unset.
+    storeLatitude: order.store.mapLat ?? null,
+    storeLongitude: order.store.mapLng ?? null,
+    mapLat: order.store.mapLat ?? null,
+    mapLng: order.store.mapLng ?? null,
+    pickupVerification: {
+      verified: Boolean(order.pickupVerifiedAt),
+      verifiedAt: order.pickupVerifiedAt?.toISOString() ?? null,
+      verifiedByRiderId: order.pickupVerifiedByRiderId ?? null,
+    },
     riderName: order.rider?.name ?? null,
     riderPhone: order.rider?.phone ?? null,
     rider: order.rider
@@ -742,14 +896,37 @@ export function mapOrderDetail(order: {
     bfpCharge: money(order.bfpCharge),
     prescriptionNumber: order.prescriptionNumber || null,
     itemCount: order.items.reduce((sum, item) => sum + item.quantity, 0),
-    items: order.items.map((item) => ({
-      productId: item.productId,
-      name: item.name,
-      sku: item.sku,
-      unitPrice: money(item.unitPrice),
-      quantity: item.quantity,
-      lineTotal: money(item.lineTotal),
-    })),
+    items: order.items.map((item) => {
+      const rack = String(item.product?.rackLocation ?? '').trim()
+      const barcode = String(item.product?.barcode ?? '').trim()
+      return {
+        id: item.id,
+        productId: item.productId,
+        name: item.name,
+        sku: item.sku,
+        imageUrl: item.product?.imageUrl ?? '',
+        unitPrice: money(item.unitPrice),
+        quantity: item.quantity,
+        lineTotal: money(item.lineTotal),
+        // Only expose real rack text from Product — empty string becomes null (never invent).
+        rackLocation: rack || null,
+        // Real product barcode for rider pickup scan UX (server still validates).
+        barcode: barcode || null,
+        productReview: item.productReview
+          ? {
+              id: item.productReview.id,
+              rating: item.productReview.rating,
+              comment: item.productReview.comment,
+              photos: Array.isArray(item.productReview.photos) ? item.productReview.photos : [],
+              status: item.productReview.status,
+              moderationNotes: item.productReview.moderationNotes,
+              canEdit: item.productReview.status !== 'approved',
+              createdAt: item.productReview.createdAt.toISOString(),
+              updatedAt: item.productReview.updatedAt.toISOString(),
+            }
+          : null,
+      }
+    }),
     charges: (order.charges ?? []).map((charge) => ({
       kind: charge.kind,
       label: charge.label,
@@ -801,7 +978,7 @@ export function mapOrderDetail(order: {
           },
           {
             id: 'on_way',
-            title: 'Picked up · On the way',
+            title: 'Picked up Â· On the way',
             completed: completed >= 3,
             timeLabel: activityTime(2) ?? undefined,
           },
@@ -825,7 +1002,7 @@ function storeSectionHtml(detail: ReturnType<typeof mapOrderDetail>, currencyCod
     .join('')
   return `<section style="margin:20px 0;padding-bottom:16px;border-bottom:1px solid #e5e5e5">
   <h2 style="margin:0 0 6px;font-size:18px">${detail.storeName}</h2>
-  <p class="muted" style="margin:0 0 8px">${detail.id} · ${detail.storeAddress}</p>
+  <p class="muted" style="margin:0 0 8px">${detail.id} Â· ${detail.storeAddress}</p>
   <table><thead><tr><th>Product</th><th>Qty</th><th>Price</th><th>Total</th></tr></thead><tbody>${rows}</tbody></table>
   <p>Products: ${fmt(detail.productSubtotal)}<br/>Delivery: ${fmt(detail.deliveryCharge)}<br/>Service: ${fmt(detail.serviceCharge)}<br/>BFP: ${fmt(detail.bfpCharge)}<br/>Discount: ${fmt(detail.discount)}<br/><strong>Store total: ${fmt(detail.total)}</strong></p>
   </section>`
@@ -841,9 +1018,9 @@ export async function receiptHtml(
   const combinedTotal = Math.round(stores.reduce((sum, row) => sum + row.total, 0) * 100) / 100
   const splitNote =
     stores.length > 1
-      ? `<p class="note"><strong>Multi-store checkout</strong> — ${stores.length} pharmacy orders in this receipt.</p>`
+      ? `<p class="note"><strong>Multi-store checkout</strong> â€” ${stores.length} pharmacy orders in this receipt.</p>`
       : ''
-  const recipient = [detail.recipientName, detail.recipientPhone].filter(Boolean).join(' · ')
+  const recipient = [detail.recipientName, detail.recipientPhone].filter(Boolean).join(' Â· ')
   return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Receipt ${detail.id}</title>
   <style>
     :root{color-scheme:light}
@@ -870,7 +1047,7 @@ export async function receiptHtml(
     <div class="brand"><div class="mark">H</div><div><h1>Hera Pharmacy</h1><div class="sub">Official order receipt</div></div></div>
     <div class="meta">
       <div class="cell"><div class="label">Date</div><div class="value">${new Date(detail.createdAt).toLocaleString()}</div></div>
-      <div class="cell"><div class="label">Payment</div><div class="value">${detail.paymentLabel} · ${detail.paymentStatus}${detail.transactionId ? ` · ${detail.transactionId}` : ''}</div></div>
+      <div class="cell"><div class="label">Payment</div><div class="value">${detail.paymentLabel} Â· ${detail.paymentStatus}${detail.transactionId ? ` Â· ${detail.transactionId}` : ''}</div></div>
     </div>
     <div class="addr">
       <div class="label">${detail.deliveryType === 'pickup' ? 'Pickup' : 'Deliver to'}</div>
@@ -886,18 +1063,34 @@ export async function receiptHtml(
 
 async function resolveCustomerAddressId(customerId: string, addressId?: string) {
   if (addressId) {
-    const match = await prisma.customerAddress.findFirst({
+    const selected = await prisma.customerAddress.findFirst({
       where: { id: addressId, customerId },
-      select: { id: true },
     })
-    if (match) return match.id
+
+    if (!selected) {
+      throw new HttpError(400, 'Selected delivery address was not found')
+    }
+
+    if (!isEligiblePakistanAddress(selected)) {
+      throw new HttpError(
+        400,
+        'Selected address is not eligible for delivery. Update it with a valid Pakistani address and map location.',
+      )
+    }
+
+    return selected.id
   }
-  const fallback = await prisma.customerAddress.findFirst({
+
+  const savedAddresses = await prisma.customerAddress.findMany({
     where: { customerId },
     orderBy: [{ isDefault: 'desc' }, { label: 'asc' }],
-    select: { id: true },
   })
-  return fallback?.id
+
+  const eligibleAddress = savedAddresses.find((address) =>
+    isEligiblePakistanAddress(address),
+  )
+
+  return eligibleAddress?.id
 }
 
 export async function planCheckoutSplit(input: {
@@ -953,7 +1146,7 @@ export async function planCheckoutSplit(input: {
         lineTotal: line.lineTotal,
       })),
       ...quoted.charges,
-      etaMinutes: input.deliveryType === 'express' ? 30 : input.deliveryType === 'pickup' ? 20 : 60,
+      etaMinutes: getDeliveryEtaMinutes(input.deliveryType, quoted.deliveryDistanceKm),
     })
   }
 
@@ -1122,4 +1315,6 @@ export async function placeMultiStoreCheckout(input: {
 }
 
 export type Tx = Prisma.TransactionClient
+
+
 

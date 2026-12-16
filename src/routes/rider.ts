@@ -22,8 +22,10 @@ import {
 } from '../services/deliveryOtp.js'
 import {
   assertProofReadyForDelivery,
+  countPodEvidence,
   resolveProofFile,
   saveDeliveryProof,
+  type ProofKind,
 } from '../services/deliveryProof.js'
 import { assertStatusTransition } from '../services/orderStatus.js'
 import { mapOrderDetail } from '../services/orders.js'
@@ -42,7 +44,8 @@ import {
   mapRiderProfile,
   type EarningsRange,
 } from '../services/riderOps.js'
-import { loadRiderOrder, requireRiderForUser } from '../services/riders.js'
+import { loadRiderOrder, requireRiderForUser, riderOrderDetailInclude } from '../services/riders.js'
+import { assertPickupVerified, verifyRiderPickupCode } from '../services/pickupVerify.js'
 import { writeAudit } from '../services/permissions.js'
 
 const proofUpload = multer({
@@ -201,7 +204,7 @@ riderRouter.patch('/availability', async (req, res, next) => {
   }
 })
 
-/** Desk support request — creates an admin notice; never invents a ticket system. */
+/** Desk support request â€” creates an admin notice; never invents a ticket system. */
 riderRouter.post('/support', async (req, res, next) => {
   try {
     const rider = await resolveRider(req)
@@ -215,7 +218,7 @@ riderRouter.post('/support', async (req, res, next) => {
     const storeName = rider.store?.name || 'Pharmacy'
     await prisma.notice.create({
       data: {
-        title: `Rider support · ${rider.name}`,
+        title: `Rider support Â· ${rider.name}`,
         body: `[${storeName}] ${body.subject}\n\n${body.message}\n\nPhone: ${rider.phone || 'n/a'}`,
         at: 'Just now',
         page: 'riders',
@@ -228,7 +231,7 @@ riderRouter.post('/support', async (req, res, next) => {
         userId: rider.userId,
         type: 'support',
         title: 'Support request sent',
-        body: `Your message “${body.subject}” was sent to the pharmacy desk.`,
+        body: `Your message â€œ${body.subject}â€ was sent to the pharmacy desk.`,
         data: { subject: body.subject, action: 'support_sent' },
       },
     })
@@ -297,7 +300,7 @@ riderRouter.patch('/me', async (req, res, next) => {
       await prisma.notice.create({
         data: {
           title: 'Rider vehicle registration updated',
-          body: `${rider.name} updated vehicle registration to “${body.vehicleRegistration || '—'}”.`,
+          body: `${rider.name} updated vehicle registration to â€œ${body.vehicleRegistration || 'â€”'}â€.`,
           at: 'Just now',
           page: 'riders',
         },
@@ -453,7 +456,11 @@ riderRouter.get('/orders', async (req, res, next) => {
       },
       include: {
         store: true,
-        items: true,
+        items: {
+          include: {
+            product: { select: { imageUrl: true, rackLocation: true, barcode: true } },
+          },
+        },
         charges: true,
         rider: true,
         customer: { select: { name: true, phone: true } },
@@ -586,7 +593,7 @@ async function advanceRiderOrder(
 
   const updated = await prisma.order.findUniqueOrThrow({
     where: { id: order.id },
-    include: { items: true, charges: true, store: true, rider: true },
+    include: riderOrderDetailInclude,
   })
 
   await prisma.orderActivity.create({
@@ -689,15 +696,68 @@ riderRouter.post('/orders/:number/reject', async (req, res, next) => {
   }
 })
 
+/**
+ * Pharmacy handover barcode/QR verification for the assigned rider only.
+ * Must match this order number or an authorized line-item SKU/barcode.
+ */
+riderRouter.post('/orders/:number/verify-pickup', async (req, res, next) => {
+  try {
+    const rider = await resolveRider(req)
+    const body = z
+      .object({
+        code: z.string().trim().min(1).max(120),
+      })
+      .parse(req.body)
+
+    const result = await verifyRiderPickupCode({
+      riderId: rider.id,
+      riderName: rider.name,
+      riderStoreId: rider.storeId!,
+      orderNumber: String(req.params.number),
+      code: body.code,
+    })
+
+    res.json({
+      ok: true,
+      alreadyVerified: result.alreadyVerified,
+      matched: result.matched,
+      verifiedAt: result.verifiedAt,
+      order: {
+        ...mapOrderDetail(result.order),
+        customerName: result.order.customer.name,
+        customerPhone: result.order.customer.phone,
+        nextAction:
+          result.order.status === 'placed'
+            ? 'confirm'
+            : result.order.status === 'preparing'
+              ? 'pickup'
+              : result.order.status === 'out_for_delivery'
+                ? 'deliver'
+                : null,
+      },
+    })
+  } catch (error) {
+    next(
+      error instanceof z.ZodError
+        ? new HttpError(400, error.issues[0]?.message || 'Enter a pickup barcode or order number')
+        : error,
+    )
+  }
+})
+
 riderRouter.post('/orders/:number/pickup', async (req, res, next) => {
   try {
+    const rider = await resolveRider(req)
+    const order = await loadRiderOrder(String(req.params.number), rider.id)
+    assertPickupVerified(order)
+
     const updated = await advanceRiderOrder(
       req,
       'out_for_delivery',
       'Picked up medicine from pharmacy',
       {
         title: 'On the way',
-        body: (number) => `${number}: medicine picked up — rider is on the way to you.`,
+        body: (number) => `${number}: medicine picked up â€” rider is on the way to you.`,
       },
     )
     res.json(mapOrderDetail(updated))
@@ -776,7 +836,7 @@ riderRouter.post('/orders/:number/exception', async (req, res, next) => {
     await prisma.notice
       .create({
         data: {
-          title: `Delivery exception · ${order.number}`,
+          title: `Delivery exception Â· ${order.number}`,
           body: `${rider.name}: ${humanDetail}`,
           at: 'Just now',
           page: 'riders',
@@ -784,7 +844,7 @@ riderRouter.post('/orders/:number/exception', async (req, res, next) => {
       })
       .catch(() => undefined)
 
-    // Customer payload stays high-level — no internal reason codes.
+    // Customer payload stays high-level â€” no internal reason codes.
     await notifyCustomer({
       customerId: order.customerId,
       type: 'order',
@@ -820,11 +880,16 @@ riderRouter.post('/orders/:number/deliver', async (req, res, next) => {
     }
     assertStatusTransition(order.deliveryType, order.status, 'delivered')
     assertOtpReadyForDelivery(order)
-    assertProofReadyForDelivery(order.id, order.deliveryProofs?.length ?? 0)
+    const evidence = await countPodEvidence(order.id)
+    assertProofReadyForDelivery(order.id, evidence.total, {
+      photo: evidence.photo,
+      signature: evidence.signature,
+      gpsVerified: evidence.gpsVerified,
+    })
 
     const isCod = isCodPaymentLabel(order.paymentLabel)
     if (!isCod && body.collectedAmount != null) {
-      throw new HttpError(400, 'This order is already paid online — COD collection is not allowed')
+      throw new HttpError(400, 'This order is already paid online â€” COD collection is not allowed')
     }
 
     const now = new Date()
@@ -883,7 +948,7 @@ riderRouter.post('/orders/:number/deliver', async (req, res, next) => {
         data: {
           orderId: order.id,
           label: 'COD collected',
-          detail: `${formatAppMoney(body.collectedAmount, currency.code)}${body.note ? ` — ${body.note}` : ''}`,
+          detail: `${formatAppMoney(body.collectedAmount, currency.code)}${body.note ? ` â€” ${body.note}` : ''}`,
           actor: rider.name,
         },
       })
@@ -934,7 +999,7 @@ riderRouter.post('/orders/:number/deliver', async (req, res, next) => {
   }
 })
 
-/** Rider arrived at customer door — issues email OTP (idempotent if still valid). */
+/** Rider arrived at customer door â€” issues email OTP (idempotent if still valid). */
 riderRouter.post('/orders/:number/arrive', async (req, res, next) => {
   try {
     const rider = await resolveRider(req)
@@ -954,10 +1019,10 @@ riderRouter.post('/orders/:number/arrive', async (req, res, next) => {
     await prisma.orderActivity.create({
       data: {
         orderId: order.id,
-        label: result.reused ? 'Rider arrived (OTP already active)' : 'Rider arrived — delivery OTP emailed',
+        label: result.reused ? 'Rider arrived (OTP already active)' : 'Rider arrived â€” delivery OTP emailed',
         detail: result.reused
           ? 'Existing email OTP reused'
-          : `Email channel · ${result.customerEmailMasked || 'customer'}`,
+          : `Email channel Â· ${result.customerEmailMasked || 'customer'}`,
         actor: rider.name,
       },
     })
@@ -1083,23 +1148,125 @@ riderRouter.post('/orders/:number/proof', (req, res, next) => {
         throw new HttpError(400, 'Proof can only be uploaded for an active delivery')
       }
       if (!req.file) throw new HttpError(400, 'Attach a delivery photo')
+      const kindRaw = String(req.body?.kind || 'photo')
+      const kind = (['photo', 'signature', 'failed_evidence'].includes(kindRaw)
+        ? kindRaw
+        : 'photo') as ProofKind
+      const lat = req.body?.lat != null && req.body.lat !== '' ? Number(req.body.lat) : null
+      const lng = req.body?.lng != null && req.body.lng !== '' ? Number(req.body.lng) : null
       const proof = await saveDeliveryProof({
         orderId: order.id,
         riderId: rider.id,
         buffer: req.file.buffer,
         mimeType: req.file.mimetype,
         originalName: req.file.originalname,
+        kind,
+        lat,
+        lng,
+        note: typeof req.body?.note === 'string' ? req.body.note : '',
+        addressJson: order.addressJson,
       })
+      if (proof.gpsVerified && lat != null && lng != null) {
+        await prisma.order.update({
+          where: { id: order.id },
+          data: {
+            podLat: lat,
+            podLng: lng,
+            podGpsVerified: true,
+            podGpsDistanceM: proof.gpsDistanceM ?? undefined,
+          },
+        })
+      }
       await prisma.orderActivity.create({
         data: {
           orderId: order.id,
-          label: 'Proof of delivery uploaded',
+          label:
+            kind === 'signature'
+              ? 'Customer signature captured'
+              : kind === 'failed_evidence'
+                ? 'Failed delivery evidence uploaded'
+                : 'Proof of delivery uploaded',
           detail: proof.id,
           actor: rider.name,
         },
       })
       const refreshed = await loadRiderOrder(order.number, rider.id)
       res.status(201).json({ proof, order: mapOrderDetail(refreshed) })
+    } catch (error) {
+      next(error)
+    }
+  })
+})
+
+/** Mark delivery failed with required evidence — does not mark delivered. */
+riderRouter.post('/orders/:number/fail-delivery', (req, res, next) => {
+  proofUpload.single('photo')(req, res, async (uploadError) => {
+    try {
+      if (uploadError) throw uploadError
+      const rider = await resolveRider(req)
+      const bodyReason = String(req.body?.reason || '')
+      if (!(EXCEPTION_REASONS as readonly string[]).includes(bodyReason)) {
+        throw new HttpError(400, 'Choose a valid failed-delivery reason')
+      }
+      const order = await loadRiderOrder(String(req.params.number), rider.id)
+      if (order.storeId !== rider.storeId) {
+        throw new HttpError(403, 'This order belongs to a different pharmacy')
+      }
+      assertStatusTransition(order.deliveryType, order.status, 'delivery_failed')
+      if (!req.file) throw new HttpError(400, 'Attach failed-delivery evidence photo')
+
+      const lat = req.body?.lat != null && req.body.lat !== '' ? Number(req.body.lat) : null
+      const lng = req.body?.lng != null && req.body.lng !== '' ? Number(req.body.lng) : null
+      const note = typeof req.body?.note === 'string' ? req.body.note.trim() : ''
+
+      const proof = await saveDeliveryProof({
+        orderId: order.id,
+        riderId: rider.id,
+        buffer: req.file.buffer,
+        mimeType: req.file.mimetype,
+        kind: 'failed_evidence',
+        lat,
+        lng,
+        note: note || bodyReason,
+        addressJson: order.addressJson,
+      })
+
+      const now = new Date()
+      const locked = await prisma.order.updateMany({
+        where: {
+          id: order.id,
+          riderId: rider.id,
+          status: { in: ['preparing', 'out_for_delivery'] },
+          deliveryFailedAt: null,
+        },
+        data: {
+          status: 'delivery_failed',
+          deliveryFailedAt: now,
+          deliveryFailReason: note ? `${bodyReason}: ${note}` : bodyReason,
+        },
+      })
+      if (locked.count !== 1) {
+        throw new HttpError(409, 'This order was updated elsewhere. Refresh and try again.', 'STATUS_CONFLICT')
+      }
+
+      await prisma.orderActivity.create({
+        data: {
+          orderId: order.id,
+          label: 'Delivery failed',
+          detail: `[rider:${rider.id}] ${bodyReason}${note ? `: ${note}` : ''} · evidence ${proof.id}`,
+          actor: rider.name,
+        },
+      })
+      await notifyCustomer({
+        customerId: order.customerId,
+        type: 'order',
+        title: 'Delivery unsuccessful',
+        body: `${order.number}: delivery could not be completed. The pharmacy will follow up.`,
+        data: { orderNumber: order.number, status: 'delivery_failed', kind: 'delivery_failed' },
+      }).catch(() => undefined)
+
+      const refreshed = await loadRiderOrder(order.number, rider.id)
+      res.json({ ok: true, proof, order: mapOrderDetail(refreshed) })
     } catch (error) {
       next(error)
     }
