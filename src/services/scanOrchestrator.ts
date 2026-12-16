@@ -139,7 +139,12 @@ export async function resolveBarcodeScan(input: {
 }) {
   const vision = visionCapabilityStatus()
   try {
-    const product = await lookupProductByCode({ code: input.code, storeId: input.storeId })
+    let product = await lookupProductByCode({ code: input.code, storeId: input.storeId })
+    // Store-scoped miss: try global catalog identity before creating PendingMedicine,
+    // then still compute availability against the selected store.
+    if (!product && input.storeId) {
+      product = await lookupProductByCode({ code: input.code })
+    }
     if (!product) {
       const knownPending = await prisma.pendingMedicine.findFirst({
         where: {
