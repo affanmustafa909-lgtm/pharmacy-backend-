@@ -163,6 +163,19 @@ const registerSchema = z.object({
 
 export const authRouter = Router()
 
+authRouter.get('/stores', async (_req, res, next) => {
+  try {
+    const stores = await prisma.store.findMany({
+      where: { status: { not: 'archived' } },
+      select: { id: true, code: true, name: true, status: true },
+      orderBy: { name: 'asc' },
+    })
+    res.json({ stores })
+  } catch (error) {
+    next(error)
+  }
+})
+
 authRouter.post('/register', async (req, res, next) => {
   try {
     const body = registerSchema.parse(req.body)
@@ -436,6 +449,8 @@ authRouter.post('/login', async (req, res, next) => {
         email: z.string().trim().min(3).max(160).optional(),
         phone: z.string().trim().min(6).max(40).optional(),
         password: z.string().min(6),
+        portalMode: z.enum(['admin', 'store']).optional(),
+        storeId: z.string().trim().min(1).optional(),
       })
       .refine((value) => Boolean(value.email?.trim() || value.phone?.trim()), {
         message: 'Enter your email or phone number',
@@ -471,6 +486,9 @@ authRouter.post('/login', async (req, res, next) => {
     if (!user) {
       throw new HttpError(401, 'Account not found.', 'USER_NOT_FOUND')
     }
+    if (user.blocked) {
+      throw new HttpError(403, 'This account is inactive or blocked. Contact your administrator.', 'ACCOUNT_BLOCKED')
+    }
     if (!(await checkPassword(body.password, user.passwordHash))) {
       throw new HttpError(401, 'Invalid credentials.', 'INVALID_CREDENTIALS')
     }
@@ -501,6 +519,51 @@ authRouter.post('/login', async (req, res, next) => {
       // Approved but deactivated or not yet assigned a pharmacy by admin.
       if (!rider.active || !rider.storeId) {
         throw new HttpError(403, 'Account inactive.', 'RIDER_INACTIVE')
+      }
+    }
+
+    if (user.role === 'STAFF') {
+      const staffAccess = await loadStoreAccess({
+        id: user.id,
+        role: user.role,
+        storeId: user.storeId,
+        email: user.email,
+        name: user.name,
+      })
+      if (staffAccess.length === 0) {
+        throw new HttpError(
+          403,
+          'No active pharmacy branch is assigned to this account. Contact your Super Admin.',
+        )
+      }
+      if (body.portalMode === 'store' && body.storeId) {
+        const targetStore = await prisma.store.findFirst({
+          where: { id: body.storeId, status: { not: 'archived' } },
+          select: { id: true, name: true },
+        })
+        if (!targetStore) {
+          throw new HttpError(404, 'Selected pharmacy branch was not found.')
+        }
+        if (!staffAccess.some((item) => item.storeId === targetStore.id)) {
+          throw new HttpError(
+            403,
+            `This account is not assigned to ${targetStore.name}. Please select your assigned pharmacy branch.`,
+          )
+        }
+      }
+    } else if (body.portalMode === 'store') {
+      if (user.role !== 'ADMIN') {
+        throw new HttpError(403, 'Store Portal is restricted to pharmacy staff and administrators.')
+      }
+      if (!body.storeId) {
+        throw new HttpError(400, 'Select your pharmacy branch to sign in.')
+      }
+      const targetStore = await prisma.store.findFirst({
+        where: { id: body.storeId, status: { not: 'archived' } },
+        select: { id: true },
+      })
+      if (!targetStore) {
+        throw new HttpError(404, 'Selected pharmacy branch was not found.')
       }
     }
 

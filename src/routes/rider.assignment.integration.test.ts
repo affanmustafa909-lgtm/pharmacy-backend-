@@ -14,6 +14,7 @@ let server: http.Server
 let baseUrl = ''
 
 let cityStoreId = ''
+let origCityCoords: { mapLat: number | null; mapLng: number | null } | null = null
 let alexRiderId = ''
 let customer: { id: string; email: string; name: string }
 let addressId = ''
@@ -65,6 +66,13 @@ before(async () => {
   const city = await prisma.store.findFirst({ where: { code: 'CTY', status: 'active' } })
   assert.ok(city, 'City Pharmacy seed store required')
   cityStoreId = city.id
+  if (city.mapLat == null || city.mapLng == null) {
+    origCityCoords = { mapLat: city.mapLat, mapLng: city.mapLng }
+    await prisma.store.update({
+      where: { id: city.id },
+      data: { mapLat: 24.8138, mapLng: 67.0225 },
+    })
+  }
 
   const alex = await prisma.rider.findFirst({
     where: {
@@ -206,6 +214,12 @@ after(async () => {
   if (createdUserIds.length) {
     await prisma.customerNotification.deleteMany({ where: { customerId: { in: createdUserIds } } })
     await prisma.user.deleteMany({ where: { id: { in: createdUserIds } } })
+  }
+  if (origCityCoords && cityStoreId) {
+    await prisma.store.update({
+      where: { id: cityStoreId },
+      data: origCityCoords,
+    })
   }
 })
 

@@ -1879,6 +1879,12 @@ adminRouter.post('/orders/:number/assign-rider', async (req, res, next) => {
     if (!rider) {
       throw new HttpError(400, 'Choose an active approved rider for this pharmacy')
     }
+    if (!rider.isOnline) {
+      throw new HttpError(400, 'Rider is offline and cannot be assigned new deliveries', 'RIDER_OFFLINE')
+    }
+    if (rider.onBreak) {
+      throw new HttpError(400, 'Rider is on break and cannot be assigned new deliveries', 'RIDER_ON_BREAK')
+    }
     if (order.riderId === rider.id) {
       throw new HttpError(400, 'This rider is already assigned to the order')
     }
@@ -2945,6 +2951,24 @@ adminRouter.get('/customers/:id/activities', async (req, res, next) => {
     if (!customer) {
       throw new HttpError(404, 'Customer not found')
     }
+    if (req.user!.role !== 'ADMIN') {
+      const allowed = await accessibleStoreIds(req.user!)
+      const hasStoreRelation =
+        allowed && allowed.length > 0
+          ? await prisma.user.count({
+              where: {
+                id: customer.id,
+                OR: [
+                  { orders: { some: { storeId: { in: allowed } } } },
+                  { creditAccounts: { some: { storeId: { in: allowed } } } },
+                ],
+              },
+            })
+          : 0
+      if (!hasStoreRelation) {
+        throw new HttpError(403, 'You cannot view customers outside your pharmacy branch')
+      }
+    }
 
     const activities = await prisma.auditLog.findMany({
       where: {
@@ -2991,6 +3015,24 @@ adminRouter.patch('/customers/:id', async (req, res, next) => {
     const existing = await prisma.user.findUnique({ where: { id: req.params.id } })
     if (!existing || existing.role !== 'CUSTOMER') {
       throw new HttpError(404, 'Customer not found')
+    }
+    if (req.user!.role !== 'ADMIN') {
+      const allowed = await accessibleStoreIds(req.user!)
+      const hasStoreRelation =
+        allowed && allowed.length > 0
+          ? await prisma.user.count({
+              where: {
+                id: existing.id,
+                OR: [
+                  { orders: { some: { storeId: { in: allowed } } } },
+                  { creditAccounts: { some: { storeId: { in: allowed } } } },
+                ],
+              },
+            })
+          : 0
+      if (!hasStoreRelation) {
+        throw new HttpError(403, 'You cannot modify customers outside your pharmacy branch')
+      }
     }
 
     const nextEmail = body.email ? body.email.toLowerCase() : existing.email

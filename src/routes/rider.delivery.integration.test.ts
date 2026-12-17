@@ -8,6 +8,8 @@ import { prisma } from '../lib/prisma.js'
 
 process.env.DELIVERY_OTP_REQUIRED = '0'
 process.env.DELIVERY_PROOF_REQUIRED = '0'
+process.env.DELIVERY_SIGNATURE_REQUIRED = '0'
+process.env.DELIVERY_GPS_REQUIRED = '0'
 
 const app = createApp()
 const suffix = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`

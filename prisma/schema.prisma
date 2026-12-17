@@ -570,6 +570,8 @@ model RiderDutyShift {
   @@index([riderId, status])
   @@index([storeId, status, startedAt])
   @@index([scheduleId])
+  // Open-shift uniqueness (one active|on_break per rider) is enforced by a
+  // PostgreSQL partial unique index — see migration 20261216190000_rider_duty_one_open_shift.
 }
 
 model RiderDutyBreak {

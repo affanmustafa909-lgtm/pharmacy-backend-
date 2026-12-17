@@ -9,6 +9,8 @@ import { placeOrder } from '../services/orders.js'
 
 process.env.DELIVERY_OTP_REQUIRED = '0'
 process.env.DELIVERY_PROOF_REQUIRED = '0'
+process.env.DELIVERY_SIGNATURE_REQUIRED = '0'
+process.env.DELIVERY_GPS_REQUIRED = '0'
 
 const app = createApp()
 const suffix = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`
@@ -119,6 +121,8 @@ before(async () => {
       userId: riderUser.id,
       storeId,
       active: true,
+      isOnline: true,
+      onBreak: false,
       isPrimary: true,
       approvalStatus: 'approved',
       notes: 'reject-cod-it',
@@ -146,6 +150,8 @@ before(async () => {
       userId: rider2User.id,
       storeId,
       active: true,
+      isOnline: true,
+      onBreak: false,
       isPrimary: false,
       approvalStatus: 'approved',
       notes: 'reject-cod-it-2',
@@ -421,6 +427,11 @@ test('COD placeOrder starts unpaid; deliver requires exact collection', async ()
   const ownerToken = tokenFor(riderUser, 'RIDER', storeId)
 
   await api('POST', `/rider/orders/${created.number}/confirm`, { token: ownerToken, body: {} })
+  const verified = await api('POST', `/rider/orders/${created.number}/verify-pickup`, {
+    token: ownerToken,
+    body: { code: created.number },
+  })
+  assert.equal(verified.status, 200)
   await api('POST', `/rider/orders/${created.number}/pickup`, { token: ownerToken, body: {} })
 
   const missing = await api('POST', `/rider/orders/${created.number}/deliver`, {

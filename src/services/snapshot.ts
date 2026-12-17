@@ -379,6 +379,18 @@ export async function buildSnapshot(actor: AuthUser) {
         emailError: order.deliveryOtpEmailError || null,
         proofRequired: process.env.DELIVERY_PROOF_REQUIRED === '1',
         proofCount: order.deliveryProofs?.length ?? 0,
+        photoCount: (order.deliveryProofs ?? []).filter(
+          (p) => (p as { kind?: string }).kind !== 'signature' && (p as { kind?: string }).kind !== 'failed_evidence',
+        ).length,
+        signatureCount: (order.deliveryProofs ?? []).filter(
+          (p) => (p as { kind?: string }).kind === 'signature',
+        ).length,
+        signatureRequired: process.env.DELIVERY_SIGNATURE_REQUIRED !== '0',
+        gpsRequired: process.env.DELIVERY_GPS_REQUIRED !== '0',
+        gpsVerified:
+          Boolean((order as { podGpsVerified?: boolean }).podGpsVerified) ||
+          (order.deliveryProofs ?? []).some((p) => (p as { gpsVerified?: boolean }).gpsVerified),
+        deliveredAt: order.deliveredAt?.toISOString() ?? null,
       },
       createdAt: order.createdAt.toISOString(),
       productSubtotal: money(order.productSubtotal),

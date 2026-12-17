@@ -1,6 +1,36 @@
 import type { RiderDutyShift, RiderDutySchedule } from '@prisma/client'
+import { Prisma } from '@prisma/client'
 import { HttpError } from '../lib/http.js'
 import { prisma } from '../lib/prisma.js'
+import {
+  pakistanDateKey,
+  pakistanDayEndUtc,
+  pakistanDayStartUtc,
+  rollupDailyWorkingHours,
+  summarizeHoursForDate,
+  type ShiftHoursInput,
+  RIDER_HOURS_TIMEZONE,
+} from './riderWorkingHours.js'
+
+function isUniqueViolation(error: unknown) {
+  return (
+    error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002'
+  )
+}
+
+function toHoursInput(
+  shift: RiderDutyShift & { breaks?: Array<{ startedAt: Date; endedAt: Date | null }> },
+): ShiftHoursInput {
+  return {
+    id: shift.id,
+    startedAt: shift.startedAt,
+    endedAt: shift.endedAt,
+    totalBreakMs: shift.totalBreakMs,
+    breakStartedAt: shift.breakStartedAt,
+    status: shift.status,
+    breaks: shift.breaks,
+  }
+}
 
 export type ShiftView = {
   id: string
@@ -72,11 +102,13 @@ export async function riderHasOpenDutyShift(riderId: string) {
 
 export async function getRiderDutyStatus(riderId: string) {
   const open = await getOpenDutyShift(riderId)
+  // Hide schedules already consumed by a started/completed shift (no new enum required).
   const upcoming = await prisma.riderDutySchedule.findMany({
     where: {
       riderId,
       status: 'scheduled',
       endsAt: { gte: new Date() },
+      shifts: { none: {} },
     },
     orderBy: { startsAt: 'asc' },
     take: 10,
@@ -133,25 +165,43 @@ export async function startDutyShift(input: {
     scheduleId = window?.id ?? null
   }
 
-  const created = await prisma.$transaction(async (tx) => {
-    const shift = await tx.riderDutyShift.create({
-      data: {
-        riderId: input.riderId,
-        storeId: input.storeId,
-        scheduleId,
-        status: 'active',
-        startedAt: new Date(),
-      },
-      include: { schedule: true },
-    })
-    await tx.rider.update({
-      where: { id: input.riderId },
-      data: { isOnline: true, onBreak: false },
-    })
-    return shift
-  })
+  try {
+    const created = await prisma.$transaction(async (tx) => {
+      // Re-check inside the transaction to shrink the race window before the
+      // partial unique index rejects a concurrent insert.
+      const openInside = await tx.riderDutyShift.findFirst({
+        where: { riderId: input.riderId, status: { in: ['active', 'on_break'] } },
+        select: { id: true },
+      })
+      if (openInside) {
+        throw new HttpError(409, 'You already have an active shift. End it before starting another.', 'SHIFT_ACTIVE')
+      }
 
-  return serializeShift(created)
+      const shift = await tx.riderDutyShift.create({
+        data: {
+          riderId: input.riderId,
+          storeId: input.storeId,
+          scheduleId,
+          status: 'active',
+          startedAt: new Date(),
+        },
+        include: { schedule: true },
+      })
+      await tx.rider.update({
+        where: { id: input.riderId },
+        data: { isOnline: true, onBreak: false },
+      })
+      return shift
+    })
+
+    return serializeShift(created)
+  } catch (error) {
+    if (error instanceof HttpError) throw error
+    if (isUniqueViolation(error)) {
+      throw new HttpError(409, 'You already have an active shift. End it before starting another.', 'SHIFT_ACTIVE')
+    }
+    throw error
+  }
 }
 
 export async function startDutyBreak(riderId: string) {
@@ -292,3 +342,155 @@ export async function createDutySchedule(input: {
     },
   })
 }
+
+export async function updateDutySchedule(input: {
+  scheduleId: string
+  storeId: string
+  startsAt?: Date
+  endsAt?: Date
+  notes?: string
+  riderId?: string
+  status?: 'scheduled' | 'cancelled'
+}) {
+  const existing = await prisma.riderDutySchedule.findFirst({
+    where: { id: input.scheduleId, storeId: input.storeId },
+    include: {
+      shifts: {
+        select: { id: true, status: true },
+        take: 5,
+      },
+    },
+  })
+  if (!existing) throw new HttpError(404, 'Schedule not found')
+
+  if (existing.status === 'cancelled' && input.status !== 'cancelled') {
+    throw new HttpError(400, 'Cancelled schedules cannot be reactivated')
+  }
+  if (existing.status === 'cancelled' && input.status === 'cancelled') {
+    return existing
+  }
+
+  const hasShifts = existing.shifts.length > 0
+  const hasActiveShift = existing.shifts.some((s) => s.status === 'active' || s.status === 'on_break')
+  if (hasActiveShift) {
+    throw new HttpError(409, 'Cannot edit a schedule linked to an active shift', 'SCHEDULE_ACTIVE')
+  }
+  if (hasShifts && input.status !== 'cancelled') {
+    throw new HttpError(
+      409,
+      'Cannot edit a schedule that already has a started or completed shift',
+      'SCHEDULE_CONSUMED',
+    )
+  }
+
+  if (input.status === 'cancelled') {
+    return prisma.riderDutySchedule.update({
+      where: { id: existing.id },
+      data: { status: 'cancelled' },
+    })
+  }
+
+  const startsAt = input.startsAt ?? existing.startsAt
+  const endsAt = input.endsAt ?? existing.endsAt
+  if (endsAt.getTime() <= startsAt.getTime()) {
+    throw new HttpError(400, 'Schedule end must be after start')
+  }
+
+  const nextRiderId = input.riderId ?? existing.riderId
+  if (nextRiderId !== existing.riderId) {
+    const rider = await prisma.rider.findFirst({
+      where: {
+        id: nextRiderId,
+        storeId: input.storeId,
+        active: true,
+        approvalStatus: 'approved',
+      },
+    })
+    if (!rider) throw new HttpError(404, 'Approved rider not found for this pharmacy')
+  }
+
+  const overlap = await prisma.riderDutySchedule.findFirst({
+    where: {
+      riderId: nextRiderId,
+      status: 'scheduled',
+      id: { not: existing.id },
+      startsAt: { lt: endsAt },
+      endsAt: { gt: startsAt },
+    },
+  })
+  if (overlap) throw new HttpError(409, 'Rider already has an overlapping scheduled shift')
+
+  return prisma.riderDutySchedule.update({
+    where: { id: existing.id },
+    data: {
+      startsAt,
+      endsAt,
+      riderId: nextRiderId,
+      ...(input.notes != null ? { notes: input.notes.trim() } : {}),
+    },
+  })
+}
+
+async function loadShiftsForHoursWindow(input: {
+  riderId: string
+  storeId?: string
+  fromDate: string
+  toDate: string
+}) {
+  const from = pakistanDayStartUtc(input.fromDate)
+  const to = pakistanDayEndUtc(input.toDate)
+  return prisma.riderDutyShift.findMany({
+    where: {
+      riderId: input.riderId,
+      ...(input.storeId ? { storeId: input.storeId } : {}),
+      startedAt: { lt: to },
+      OR: [{ endedAt: null }, { endedAt: { gt: from } }],
+    },
+    include: { breaks: { orderBy: { startedAt: 'asc' } } },
+    orderBy: { startedAt: 'asc' },
+  })
+}
+
+export async function getRiderDailyHours(input: {
+  riderId: string
+  storeId?: string
+  date?: string
+  from?: string
+  to?: string
+}) {
+  const today = pakistanDateKey(new Date())
+  const fromDate = input.from || input.date || today
+  const toDate = input.to || input.date || today
+  if (pakistanDayStartUtc(toDate).getTime() < pakistanDayStartUtc(fromDate).getTime()) {
+    throw new HttpError(400, 'to date must be on or after from date')
+  }
+  // Cap history window to 93 days to keep rollups bounded.
+  const spanDays =
+    (pakistanDayStartUtc(toDate).getTime() - pakistanDayStartUtc(fromDate).getTime()) /
+      86400000 +
+    1
+  if (spanDays > 93) throw new HttpError(400, 'Date range cannot exceed 93 days')
+
+  const shifts = await loadShiftsForHoursWindow({
+    riderId: input.riderId,
+    storeId: input.storeId,
+    fromDate,
+    toDate,
+  })
+  const inputs = shifts.map(toHoursInput)
+  const days = rollupDailyWorkingHours(inputs, { fromDate, toDate })
+  const todaySummary = summarizeHoursForDate(inputs, today)
+  return {
+    timezone: RIDER_HOURS_TIMEZONE,
+    from: fromDate,
+    to: toDate,
+    today: todaySummary,
+    days,
+    totals: {
+      workedMs: days.reduce((sum, d) => sum + d.workedMs, 0),
+      breakMs: days.reduce((sum, d) => sum + d.breakMs, 0),
+      shiftCount: new Set(days.flatMap((d) => d.shiftIds)).size,
+    },
+  }
+}
+

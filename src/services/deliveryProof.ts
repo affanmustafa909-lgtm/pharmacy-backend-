@@ -68,6 +68,13 @@ export async function saveDeliveryProof(input: {
   if (input.buffer.byteLength > MAX_BYTES) {
     throw new HttpError(400, 'Proof image must be 5 MB or smaller')
   }
+  if (input.buffer.byteLength < 1) {
+    throw new HttpError(400, 'Proof image is empty')
+  }
+  // Blank / near-empty canvas exports are tiny; require a real ink capture for signatures.
+  if (kind === 'signature' && input.buffer.byteLength < 800) {
+    throw new HttpError(400, 'Signature is empty — ask the customer to sign on screen')
+  }
 
   // Duplicate protection: one signature / one failed evidence per order (photos may append).
   if (kind === 'signature' || kind === 'failed_evidence') {

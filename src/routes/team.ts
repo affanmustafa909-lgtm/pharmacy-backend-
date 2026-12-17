@@ -193,6 +193,9 @@ teamRouter.patch('/assignments/:id', async (req, res, next) => {
     if (req.user!.role === 'STAFF' && access.deskRole !== 'OWNER') {
       throw new HttpError(403, 'Only the owner can change roles')
     }
+    if (req.user!.role !== 'ADMIN' && assignment.userId === req.user!.id) {
+      throw new HttpError(403, 'You cannot modify your own store role or permissions')
+    }
     const body = z
       .object({
         deskRole: deskRoleSchema.optional(),
@@ -202,6 +205,9 @@ teamRouter.patch('/assignments/:id', async (req, res, next) => {
         canModerateProductReviews: z.boolean().optional(),
       })
       .parse(req.body)
+    if (body.deskRole === 'OWNER' && req.user!.role !== 'ADMIN') {
+      throw new HttpError(403, 'Only Super Admin can assign Owner desk role')
+    }
     const updated = await prisma.storeAssignment.update({
       where: { id: assignment.id },
       data: {
@@ -262,6 +268,12 @@ teamRouter.delete('/assignments/:id', async (req, res, next) => {
     const access = await assertStoreAccess(req.user!, assignment.storeId, { roles: ['OWNER'] })
     if (req.user!.role === 'STAFF' && access.deskRole !== 'OWNER') {
       throw new HttpError(403, 'Only the owner can revoke access')
+    }
+    if (req.user!.role !== 'ADMIN' && assignment.userId === req.user!.id) {
+      throw new HttpError(403, 'You cannot revoke your own store assignment')
+    }
+    if (req.user!.role !== 'ADMIN' && assignment.deskRole === 'OWNER') {
+      throw new HttpError(403, 'Only Super Admin can revoke Owner access')
     }
     await prisma.storeAssignment.delete({ where: { id: assignment.id } })
     if (assignment.user.storeId === assignment.storeId) {

@@ -9,7 +9,7 @@ export type RouteStopInput = {
 }
 
 export type OptimizedRoute = {
-  provider: 'osrm'
+  provider: 'osrm' | 'fallback'
   trafficAware: false
   orderedStopIds: string[]
   distanceKm: number
@@ -182,7 +182,7 @@ export async function optimizeDeliveryRoute(input: {
     const points = [input.origin, ...ordered]
     const fallback = buildLegs(points)
     return {
-      provider: 'osrm',
+      provider: 'fallback',
       trafficAware: false,
       orderedStopIds: ordered.map((s) => s.id),
       distanceKm: fallback.distanceKm,

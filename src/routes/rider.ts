@@ -172,21 +172,55 @@ riderRouter.patch('/availability', async (req, res, next) => {
       })
       .parse(req.body)
 
-    const data: { isOnline?: boolean; onBreak?: boolean } = {}
-    if (body.online !== undefined) {
-      data.isOnline = body.online
-      // Going fully offline always clears break.
-      if (!body.online) data.onBreak = false
-    }
-    if (body.onBreak !== undefined) {
-      data.onBreak = body.onBreak
-      // Break implies signed-in presence (online flag true) but GPS stays paused in the app.
-      if (body.onBreak) data.isOnline = true
+    const {
+      getOpenDutyShift,
+      startDutyBreak,
+      endDutyBreak,
+      endDutyShift,
+    } = await import('../services/riderDutyShifts.js')
+
+    // Keep Home/Profile availability toggles aligned with duty shift / break rows.
+    if (body.onBreak === true) {
+      await startDutyBreak(rider.id)
+    } else if (body.onBreak === false) {
+      const open = await getOpenDutyShift(rider.id)
+      if (open?.status === 'on_break') {
+        await endDutyBreak(rider.id)
+      }
     }
 
-    const updated = await prisma.rider.update({
+    if (body.online === false) {
+      const open = await getOpenDutyShift(rider.id)
+      if (open) {
+        // Going offline ends the open duty shift so hours stay accurate and auto-assign stops.
+        await endDutyShift(rider.id)
+      } else {
+        await prisma.rider.update({
+          where: { id: rider.id },
+          data: { isOnline: false, onBreak: false },
+        })
+      }
+    } else if (body.online === true) {
+      const open = await getOpenDutyShift(rider.id)
+      if (!open) {
+        throw new HttpError(
+          400,
+          'Start a duty shift before going online.',
+          'SHIFT_REQUIRED',
+        )
+      }
+      if (open.status === 'on_break') {
+        await endDutyBreak(rider.id)
+      } else {
+        await prisma.rider.update({
+          where: { id: rider.id },
+          data: { isOnline: true, onBreak: false },
+        })
+      }
+    }
+
+    const updated = await prisma.rider.findUniqueOrThrow({
       where: { id: rider.id },
-      data,
       select: { id: true, isOnline: true, onBreak: true },
     })
     res.json({

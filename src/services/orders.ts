@@ -19,6 +19,7 @@ import {
 import { findAssignedRiderForStore } from './riders.js'
 import { getDeliveryOtpPublicStatus } from './deliveryOtp.js'
 import { formatAppMoney, getActiveCurrencyConfig } from './currency.js'
+import { destinationCoordsFromAddressJson } from './pickupVerify.js'
 
 export type DeliveryType = 'standard' | 'express' | 'pickup'
 
@@ -341,7 +342,7 @@ export async function placeOrder(input: {
         where: { orderNumber: number, productId: line.product.id, reason: 'order_fulfillment' },
       })
       if (existingMove) continue
-      // Leave userId null for customer checkout â€” stock log is system/order driven, not a desk staff edit.
+      // Leave userId null for customer checkout — stock log is system/order driven, not a desk staff edit.
       await tx.stockMovement.create({
         data: {
           productId: line.product.id,
@@ -473,7 +474,7 @@ export async function placeOrder(input: {
       userId: assignedRider.userId,
       type: 'order',
       title: 'New delivery order',
-      body: `${order.number} at ${order.store.name} â€” confirm, pick up the medicine, then deliver to the customer.`,
+      body: `${order.number} at ${order.store.name} — confirm, pick up the medicine, then deliver to the customer.`,
       data: {
         orderNumber: order.number,
         storeId: order.storeId,
@@ -601,6 +602,7 @@ export function mapOrderDetail(order: {
   deliveryType: string
   paymentLabel: string
   addressLine: string
+  addressJson?: Prisma.JsonValue | null
   recipientName?: string | null
   recipientPhone?: string | null
   deliveryDistanceKm: number | null
@@ -780,6 +782,14 @@ export function mapOrderDetail(order: {
     storeLongitude: order.store.mapLng ?? null,
     mapLat: order.store.mapLat ?? null,
     mapLng: order.store.mapLng ?? null,
+    // Customer destination from addressJson GPS only — never invented.
+    ...(() => {
+      const dest = destinationCoordsFromAddressJson(order.addressJson)
+      return {
+        deliveryLatitude: dest.latitude,
+        deliveryLongitude: dest.longitude,
+      }
+    })(),
     pickupVerification: {
       verified: Boolean(order.pickupVerifiedAt),
       verifiedAt: order.pickupVerifiedAt?.toISOString() ?? null,
