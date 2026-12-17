@@ -187,27 +187,54 @@ adminRouter.get('/products', async (req, res, next) => {
     const { page, pageSize, skip } = pageParams(
       req.query as Record<string, unknown>,
     )
-  const q = String(req.query.q ?? '').trim()
-  const storeId = String(req.query.storeId ?? '')
-  const categoryId = String(req.query.categoryId ?? '').trim()
-  const companyId = String(req.query.companyId ?? '').trim()
-  const category = String(req.query.category ?? '').trim()
-  const barcode = String(req.query.barcode ?? '').trim()
+    const q = String(req.query.q ?? '').trim()
+    const storeId = String(req.query.storeId ?? '')
+    const categoryId = String(req.query.categoryId ?? '').trim()
+    const companyId = String(req.query.companyId ?? '').trim()
+    const company = String(req.query.company ?? '').trim()
+    const category = String(req.query.category ?? '').trim()
+    const barcode = String(req.query.barcode ?? '').trim()
+    const stockFilter = String(req.query.stockFilter ?? '').trim()
+    const sort = String(req.query.sort ?? 'name_asc').trim()
 
     if (storeId) await assertStoreAccess(req.user!, storeId)
 
     const allowed = await accessibleStoreIds(req.user!)
 
-  const where: Prisma.ProductWhereInput = {
+    let lowThreshold = 12
+    if (stockFilter === 'low') {
+      const setting = await prisma.setting.findUnique({
+        where: { id: 'default' },
+        select: { lowStockThreshold: true },
+      })
+      lowThreshold = setting?.lowStockThreshold ?? 12
+    }
+
+    const where: Prisma.ProductWhereInput = {
       ...(allowed
         ? { storeId: { in: allowed.length ? allowed : ['__none__'] } }
         : {}),
-    ...(storeId ? { storeId } : {}),
-    ...(categoryId ? { categoryId } : {}),
-    ...(companyId ? { companyId } : {}),
-    ...(category ? { category: { equals: category, mode: 'insensitive' } } : {}),
-    ...(barcode ? { barcode } : {}),
-    ...(q
+      ...(storeId ? { storeId } : {}),
+      ...(categoryId ? { categoryId } : {}),
+      ...(companyId ? { companyId } : {}),
+      ...(company
+        ? {
+            OR: [
+              { company: { name: { equals: company, mode: 'insensitive' } } },
+              { brand: { equals: company, mode: 'insensitive' } },
+            ],
+          }
+        : {}),
+      ...(category ? { category: { equals: category, mode: 'insensitive' } } : {}),
+      ...(barcode ? { barcode } : {}),
+      ...(stockFilter === 'out'
+        ? { stock: { lte: 0 } }
+        : stockFilter === 'in_stock'
+          ? { stock: { gt: 0 } }
+          : stockFilter === 'low'
+            ? { lowStockAlerts: true, stock: { gt: 0, lte: lowThreshold } }
+            : {}),
+      ...(q
         ? {
             OR: [
               { name: { contains: q, mode: 'insensitive' } },
@@ -218,19 +245,55 @@ adminRouter.get('/products', async (req, res, next) => {
               { barcode: { contains: q, mode: 'insensitive' } },
             ],
           }
-      : {}),
-  }
+        : {}),
+    }
 
-  const [total, items] = await Promise.all([
-    prisma.product.count({ where }),
-      prisma.product.findMany({
-        where,
+    const orderBy: Prisma.ProductOrderByWithRelationInput[] =
+      sort === 'name_desc'
+        ? [{ name: 'desc' }, { id: 'asc' }]
+        : sort === 'stock_asc'
+          ? [{ stock: 'asc' }, { id: 'asc' }]
+          : sort === 'stock_desc'
+            ? [{ stock: 'desc' }, { id: 'asc' }]
+            : sort === 'price_asc'
+              ? [{ price: 'asc' }, { id: 'asc' }]
+              : sort === 'price_desc'
+                ? [{ price: 'desc' }, { id: 'asc' }]
+                : [{ name: 'asc' }, { id: 'asc' }]
+
+    let total = 0
+    let items = []
+    if (stockFilter === 'expiring' || stockFilter === 'expired') {
+      const candidates = await prisma.product.findMany({
+        where: { ...where, stock: { gt: 0 } },
         include: { store: true, categoryRef: true, company: true },
-        orderBy: { name: 'asc' },
-        skip,
-        take: pageSize,
-      }),
-    ])
+        orderBy,
+      })
+      const filtered = candidates.filter((p) => {
+        const exp = isExpired(p.expiry)
+        if (stockFilter === 'expired') return exp
+        if (exp) return false
+        const parsed = new Date(p.expiry)
+        if (Number.isNaN(parsed.getTime())) return false
+        const days = Math.ceil((parsed.getTime() - Date.now()) / 86400000)
+        return days >= 0 && days <= 90
+      })
+      total = filtered.length
+      items = filtered.slice(skip, skip + pageSize)
+    } else {
+      const result = await Promise.all([
+        prisma.product.count({ where }),
+        prisma.product.findMany({
+          where,
+          include: { store: true, categoryRef: true, company: true },
+          orderBy,
+          skip,
+          take: pageSize,
+        }),
+      ])
+      total = result[0]
+      items = result[1]
+    }
 
   res.json({
     page,
