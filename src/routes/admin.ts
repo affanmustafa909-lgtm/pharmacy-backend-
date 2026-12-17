@@ -3,6 +3,7 @@ import { Router } from 'express'
 import fs from 'node:fs'
 import path from 'node:path'
 import multer from 'multer'
+import ExcelJS from 'exceljs'
 import { z } from 'zod'
 import type { ChargeKind, PercentBase, Prisma } from '@prisma/client'
 import { assertChargeRule } from '../domain/charges.js'
@@ -330,6 +331,101 @@ adminRouter.get('/products', async (req, res, next) => {
       imageUrl: product.imageUrl,
     })),
   })
+  } catch (error) {
+    next(error)
+  }
+})
+
+adminRouter.get('/products/export', async (req, res, next) => {
+  try {
+    const storeId = typeof req.query.storeId === 'string' ? req.query.storeId.trim() : ''
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : ''
+    const categoryId = typeof req.query.categoryId === 'string' ? req.query.categoryId.trim() : ''
+
+    if (storeId) await assertStoreAccess(req.user!, storeId)
+    const allowed = await accessibleStoreIds(req.user!)
+
+    const where: Record<string, unknown> = {}
+    if (allowed) {
+      where.storeId = storeId ? storeId : { in: allowed.length ? allowed : ['__none__'] }
+    } else if (storeId) {
+      where.storeId = storeId
+    }
+
+    if (categoryId) {
+      where.categoryId = categoryId
+    }
+
+    if (q) {
+      where.OR = [
+        { name: { contains: q, mode: 'insensitive' } },
+        { genericName: { contains: q, mode: 'insensitive' } },
+        { sku: { contains: q, mode: 'insensitive' } },
+        { barcode: { contains: q, mode: 'insensitive' } },
+        { brand: { contains: q, mode: 'insensitive' } },
+      ]
+    }
+
+    const products = await prisma.product.findMany({
+      where,
+      include: {
+        store: { select: { code: true } },
+        company: { select: { name: true } },
+        batches: {
+          orderBy: [{ expiry: 'asc' }, { createdAt: 'desc' }],
+          take: 1,
+        },
+      },
+      orderBy: [{ storeId: 'asc' }, { name: 'asc' }],
+      take: 5000,
+    })
+
+    const workbook = new ExcelJS.Workbook()
+    const sheet = workbook.addWorksheet('Medicines')
+    sheet.columns = [
+      { header: 'Medicine Name', key: 'name', width: 32 },
+      { header: 'Generic Name', key: 'genericName', width: 24 },
+      { header: 'Brand', key: 'brand', width: 20 },
+      { header: 'Company', key: 'company', width: 22 },
+      { header: 'Category', key: 'category', width: 20 },
+      { header: 'Strength', key: 'strength', width: 14 },
+      { header: 'Dosage Form', key: 'dosageForm', width: 16 },
+      { header: 'Barcode', key: 'barcode', width: 18 },
+      { header: 'Purchase Price (PKR)', key: 'costPrice', width: 20 },
+      { header: 'Sale Price (PKR)', key: 'price', width: 18 },
+      { header: 'Stock Quantity', key: 'stockQty', width: 15 },
+      { header: 'Expiry Date', key: 'expiryDate', width: 14 },
+      { header: 'Batch Number', key: 'batchNo', width: 16 },
+      { header: 'Store Code', key: 'storeCode', width: 12 },
+      { header: 'SKU', key: 'sku', width: 20 },
+    ]
+
+    for (const p of products) {
+      const batch = p.batches[0]
+      const cost = batch?.unitCost ?? p.costPrice
+      sheet.addRow({
+        name: p.name,
+        genericName: p.genericName ?? '',
+        brand: p.brand ?? '',
+        company: p.company?.name ?? '',
+        category: p.category ?? '',
+        strength: p.strength ?? '',
+        dosageForm: p.unitLabel ?? '',
+        barcode: p.barcode ?? '',
+        costPrice: cost !== null && cost !== undefined ? Number(cost) : '',
+        price: Number(p.price),
+        stockQty: p.stock,
+        expiryDate: batch?.expiry || p.expiry || '',
+        batchNo: batch?.batchNumber || p.batch || '',
+        storeCode: p.store?.code ?? '',
+        sku: p.sku,
+      })
+    }
+
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+    res.setHeader('Content-Disposition', 'attachment; filename="hera-medicines-export.xlsx"')
+    await workbook.xlsx.write(res)
+    res.end()
   } catch (error) {
     next(error)
   }
