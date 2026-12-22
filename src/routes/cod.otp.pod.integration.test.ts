@@ -10,6 +10,8 @@ import { clearMailMockOutbox, getMailMockOutbox } from '../services/mail.js'
 
 process.env.DELIVERY_OTP_REQUIRED = '1'
 process.env.DELIVERY_PROOF_REQUIRED = '0'
+process.env.DELIVERY_SIGNATURE_REQUIRED = '0'
+process.env.DELIVERY_GPS_REQUIRED = '0'
 process.env.SMTP_MOCK = '1'
 
 const app = createApp()

@@ -14,6 +14,9 @@ import { clearMailMockOutbox, getMailMockOutbox } from '../services/mail.js'
 
 process.env.DELIVERY_OTP_REQUIRED = '1'
 process.env.DELIVERY_PROOF_REQUIRED = '1'
+// Rehearsal covers OTP+photo; signature/GPS are enforced separately via unit + OrderDetail gates.
+process.env.DELIVERY_SIGNATURE_REQUIRED = '0'
+process.env.DELIVERY_GPS_REQUIRED = '0'
 process.env.SMTP_MOCK = '1'
 
 const app = createApp()
@@ -271,7 +274,12 @@ test('Complete delivery rehearsal: Accept → Pickup → OTP → POD → COD wit
   assert.equal(admin.status, 'preparing')
   assert.equal(admin.paymentStatus, 'unpaid')
 
-  // 2) Pickup order
+  // 2) Verify pharmacy handover barcode, then pickup
+  const pickupCodeOk = await api('POST', `/rider/orders/${orderNumber}/verify-pickup`, {
+    token: riderToken,
+    body: { code: orderNumber },
+  })
+  assert.equal(pickupCodeOk.status, 200)
   const picked = await api('POST', `/rider/orders/${orderNumber}/pickup`, {
     token: riderToken,
     body: {},

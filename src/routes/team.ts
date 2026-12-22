@@ -35,6 +35,8 @@ teamRouter.get('/stores/:storeId/team', async (req, res, next) => {
         deskRole: item.deskRole,
         canChangePrice: item.canChangePrice,
         canRefund: item.canRefund,
+        canVerifyMedicines: item.canVerifyMedicines,
+        canModerateProductReviews: item.canModerateProductReviews,
         createdAt: item.createdAt.toISOString(),
       })),
       invites: invites.map((item) => ({
@@ -44,6 +46,8 @@ teamRouter.get('/stores/:storeId/team', async (req, res, next) => {
         status: item.status,
         canChangePrice: item.canChangePrice,
         canRefund: item.canRefund,
+        canVerifyMedicines: item.canVerifyMedicines,
+        canModerateProductReviews: item.canModerateProductReviews,
         createdAt: item.createdAt.toISOString(),
         acceptedAt: item.acceptedAt?.toISOString() ?? null,
       })),
@@ -74,6 +78,8 @@ teamRouter.post('/stores/:storeId/invites', async (req, res, next) => {
         deskRole: deskRoleSchema,
         canChangePrice: z.boolean().optional(),
         canRefund: z.boolean().optional(),
+        canVerifyMedicines: z.boolean().optional(),
+        canModerateProductReviews: z.boolean().optional(),
       })
       .parse(req.body)
     if (body.deskRole === 'OWNER' && req.user!.role !== 'ADMIN') {
@@ -101,6 +107,8 @@ teamRouter.post('/stores/:storeId/invites', async (req, res, next) => {
         deskRole: body.deskRole as DeskRole,
         canChangePrice: body.canChangePrice ?? false,
         canRefund: body.canRefund ?? false,
+        canVerifyMedicines: body.canVerifyMedicines ?? false,
+        canModerateProductReviews: body.canModerateProductReviews ?? false,
         token: randomBytes(24).toString('hex'),
         invitedById: req.user!.id,
       },
@@ -116,17 +124,28 @@ teamRouter.post('/stores/:storeId/invites', async (req, res, next) => {
           deskRole: invite.deskRole,
           canChangePrice: invite.canChangePrice,
           canRefund: invite.canRefund,
+          canVerifyMedicines: invite.canVerifyMedicines,
+          canModerateProductReviews: invite.canModerateProductReviews,
         },
         update: {
           deskRole: invite.deskRole,
           canChangePrice: invite.canChangePrice,
           canRefund: invite.canRefund,
+          canVerifyMedicines: invite.canVerifyMedicines,
+          canModerateProductReviews: invite.canModerateProductReviews,
         },
       })
       if (existingUser.role === 'STAFF' && !existingUser.storeId) {
         await prisma.user.update({
           where: { id: existingUser.id },
-          data: { storeId: req.params.storeId, deskRole: invite.deskRole, canChangePrice: invite.canChangePrice, canRefund: invite.canRefund },
+          data: {
+            storeId: req.params.storeId,
+            deskRole: invite.deskRole,
+            canChangePrice: invite.canChangePrice,
+            canRefund: invite.canRefund,
+            canVerifyMedicines: invite.canVerifyMedicines,
+            canModerateProductReviews: invite.canModerateProductReviews,
+          },
         })
       }
       await prisma.staffInvite.update({
@@ -174,19 +193,31 @@ teamRouter.patch('/assignments/:id', async (req, res, next) => {
     if (req.user!.role === 'STAFF' && access.deskRole !== 'OWNER') {
       throw new HttpError(403, 'Only the owner can change roles')
     }
+    if (req.user!.role !== 'ADMIN' && assignment.userId === req.user!.id) {
+      throw new HttpError(403, 'You cannot modify your own store role or permissions')
+    }
     const body = z
       .object({
         deskRole: deskRoleSchema.optional(),
         canChangePrice: z.boolean().optional(),
         canRefund: z.boolean().optional(),
+        canVerifyMedicines: z.boolean().optional(),
+        canModerateProductReviews: z.boolean().optional(),
       })
       .parse(req.body)
+    if (body.deskRole === 'OWNER' && req.user!.role !== 'ADMIN') {
+      throw new HttpError(403, 'Only Super Admin can assign Owner desk role')
+    }
     const updated = await prisma.storeAssignment.update({
       where: { id: assignment.id },
       data: {
         ...(body.deskRole ? { deskRole: body.deskRole as DeskRole } : {}),
         ...(body.canChangePrice != null ? { canChangePrice: body.canChangePrice } : {}),
         ...(body.canRefund != null ? { canRefund: body.canRefund } : {}),
+        ...(body.canVerifyMedicines != null ? { canVerifyMedicines: body.canVerifyMedicines } : {}),
+        ...(body.canModerateProductReviews != null
+          ? { canModerateProductReviews: body.canModerateProductReviews }
+          : {}),
       },
       include: { user: true },
     })
@@ -196,6 +227,8 @@ teamRouter.patch('/assignments/:id', async (req, res, next) => {
         deskRole: updated.deskRole,
         canChangePrice: updated.canChangePrice,
         canRefund: updated.canRefund,
+        canVerifyMedicines: updated.canVerifyMedicines,
+        canModerateProductReviews: updated.canModerateProductReviews,
       },
     })
     if (updated.deskRole === 'PHARMACIST') {
@@ -220,6 +253,8 @@ teamRouter.patch('/assignments/:id', async (req, res, next) => {
       deskRole: updated.deskRole,
       canChangePrice: updated.canChangePrice,
       canRefund: updated.canRefund,
+      canVerifyMedicines: updated.canVerifyMedicines,
+      canModerateProductReviews: updated.canModerateProductReviews,
     })
   } catch (error) {
     next(error instanceof z.ZodError ? new HttpError(400, 'Invalid role update') : error)
@@ -233,6 +268,12 @@ teamRouter.delete('/assignments/:id', async (req, res, next) => {
     const access = await assertStoreAccess(req.user!, assignment.storeId, { roles: ['OWNER'] })
     if (req.user!.role === 'STAFF' && access.deskRole !== 'OWNER') {
       throw new HttpError(403, 'Only the owner can revoke access')
+    }
+    if (req.user!.role !== 'ADMIN' && assignment.userId === req.user!.id) {
+      throw new HttpError(403, 'You cannot revoke your own store assignment')
+    }
+    if (req.user!.role !== 'ADMIN' && assignment.deskRole === 'OWNER') {
+      throw new HttpError(403, 'Only Super Admin can revoke Owner access')
     }
     await prisma.storeAssignment.delete({ where: { id: assignment.id } })
     if (assignment.user.storeId === assignment.storeId) {

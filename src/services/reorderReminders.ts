@@ -46,6 +46,7 @@ export async function setReorderReminderPreference(customerId: string, enabled: 
 export async function createReorderReminder(input: {
   customerId: string
   customerName: string
+  familyMemberId?: string | null
   medicine: string
   productId?: string | null
   orderNumber?: string | null
@@ -62,6 +63,7 @@ export async function createReorderReminder(input: {
   const duplicate = await prisma.reminder.findFirst({
     where: {
       customerId: input.customerId,
+      familyMemberId: input.familyMemberId ?? null,
       kind: REORDER_KIND,
       enabled: true,
       productId: input.productId || null,
@@ -78,6 +80,7 @@ export async function createReorderReminder(input: {
     data: {
       customerId: input.customerId,
       customerName: input.customerName,
+      familyMemberId: input.familyMemberId ?? null,
       medicine: input.medicine,
       time: firstDueAt.toISOString(),
       frequency,

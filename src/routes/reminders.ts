@@ -4,6 +4,7 @@ import { prisma } from '../lib/prisma.js'
 import { HttpError } from '../lib/http.js'
 import { requireAuth, requireRole } from '../middleware/auth.js'
 import { notifyCustomer } from '../services/notifications.js'
+import { resolveFamilyAccess } from '../services/familyAccess.js'
 import {
   REORDER_KIND,
   completeReorderReminder,
@@ -15,6 +16,7 @@ import {
 
 function mapReminder(item: {
   id: string
+  familyMemberId: string | null
   medicine: string
   time: string
   frequency: string
@@ -30,6 +32,7 @@ function mapReminder(item: {
 }) {
   return {
     id: item.id,
+    familyMemberId: item.familyMemberId,
     medicine: item.medicine,
     time: item.time,
     frequency: item.frequency,
@@ -45,6 +48,26 @@ function mapReminder(item: {
   }
 }
 
+
+async function resolveReminderAccess(
+  actorId: string,
+  reminder: { customerId: string | null; familyMemberId: string | null },
+) {
+  const access = await resolveFamilyAccess({
+    actorId,
+    familyMemberId: reminder.familyMemberId,
+    permission: 'manageReminders',
+  })
+
+  if (
+    reminder.customerId !== access.ownerId ||
+    reminder.familyMemberId !== access.familyMemberId
+  ) {
+    throw new HttpError(404, 'Reminder not found')
+  }
+
+  return access
+}
 export const reminderRouter = Router()
 reminderRouter.use(requireAuth, requireRole('CUSTOMER'))
 
@@ -67,30 +90,51 @@ reminderRouter.patch('/preferences', async (req, res, next) => {
   }
 })
 
-reminderRouter.get('/mine', async (req, res) => {
-  const reminders = await prisma.reminder.findMany({
-    where: {
-      OR: [{ customerId: req.user!.id }, { customerId: null, customerName: { equals: req.user!.name, mode: 'insensitive' } }],
-    },
-    orderBy: [{ kind: 'asc' }, { medicine: 'asc' }],
-  })
-  res.json({ reminders: reminders.map(mapReminder) })
-})
+reminderRouter.get('/mine', async (req, res, next) => {
+  try {
+    const requestedMemberId =
+      typeof req.query.familyMemberId === 'string' ? req.query.familyMemberId : undefined
 
+    const access = await resolveFamilyAccess({
+      actorId: req.user!.id,
+      familyMemberId: requestedMemberId,
+      permission: 'manageReminders',
+    })
+
+    const reminders = await prisma.reminder.findMany({
+      where: {
+        customerId: access.ownerId,
+        familyMemberId: access.familyMemberId,
+      },
+      orderBy: [{ kind: 'asc' }, { medicine: 'asc' }],
+    })
+
+    res.json({ reminders: reminders.map(mapReminder) })
+  } catch (error) {
+    next(error)
+  }
+})
 reminderRouter.post('/reorder', async (req, res, next) => {
   try {
-    const body = z
-      .object({
-        medicine: z.string().trim().min(1).max(120),
-        productId: z.string().optional(),
-        orderNumber: z.string().optional(),
-        intervalDays: z.number().int().min(1).max(365).default(30),
-        dueAt: z.string().datetime({ offset: true }).or(z.string().datetime()),
-      })
-      .parse(req.body)
+    const body = z.object({
+      medicine: z.string().trim().min(1).max(120),
+      productId: z.string().optional(),
+      orderNumber: z.string().optional(),
+      familyMemberId: z.string().trim().min(1).max(100).optional(),
+      intervalDays: z.number().int().min(1).max(365).default(30),
+      dueAt: z.string().datetime({ offset: true }).or(z.string().datetime()),
+    }).parse(req.body)
+
+    const access = await resolveFamilyAccess({
+      actorId: req.user!.id,
+      familyMemberId: body.familyMemberId,
+      permission: 'manageReminders',
+    })
+
     const created = await createReorderReminder({
-      customerId: req.user!.id,
-      customerName: req.user!.name,
+      customerId: access.ownerId,
+      customerName: access.member.displayName,
+      familyMemberId: access.familyMemberId,
       medicine: body.medicine,
       productId: body.productId,
       orderNumber: body.orderNumber,
@@ -102,22 +146,28 @@ reminderRouter.post('/reorder', async (req, res, next) => {
     next(error instanceof z.ZodError ? new HttpError(400, 'Check the reorder reminder details') : error)
   }
 })
-
 reminderRouter.post('/', async (req, res, next) => {
   try {
-    const body = z
-      .object({
-        medicine: z.string().trim().min(1).max(120),
-        time: z.string().trim().min(1).max(40),
-        frequency: z.string().trim().min(1).max(80),
-        productId: z.string().optional(),
-        orderNumber: z.string().optional(),
-      })
-      .parse(req.body)
+    const body = z.object({
+      medicine: z.string().trim().min(1).max(120),
+      time: z.string().trim().min(1).max(40),
+      frequency: z.string().trim().min(1).max(80),
+      productId: z.string().optional(),
+      orderNumber: z.string().optional(),
+      familyMemberId: z.string().trim().min(1).max(100).optional(),
+    }).parse(req.body)
+
+    const access = await resolveFamilyAccess({
+      actorId: req.user!.id,
+      familyMemberId: body.familyMemberId,
+      permission: 'manageReminders',
+    })
+
     const created = await prisma.reminder.create({
       data: {
-        customerId: req.user!.id,
-        customerName: req.user!.name,
+        customerId: access.ownerId,
+        customerName: access.member.displayName,
+        familyMemberId: access.familyMemberId,
         medicine: body.medicine,
         time: body.time,
         frequency: body.frequency,
@@ -132,31 +182,29 @@ reminderRouter.post('/', async (req, res, next) => {
     next(error instanceof z.ZodError ? new HttpError(400, 'Check the reminder details') : error)
   }
 })
-
 reminderRouter.patch('/:id', async (req, res, next) => {
   try {
     const existing = await prisma.reminder.findUnique({ where: { id: req.params.id } })
     if (!existing) throw new HttpError(404, 'Reminder not found')
-    const owned =
-      existing.customerId === req.user!.id ||
-      (!existing.customerId && existing.customerName.toLowerCase() === req.user!.name.toLowerCase())
-    if (!owned) throw new HttpError(403, 'You cannot change this reminder')
-    const body = z
-      .object({
-        medicine: z.string().trim().min(1).max(120).optional(),
-        time: z.string().trim().min(1).max(80).optional(),
-        frequency: z.string().trim().min(1).max(80).optional(),
-        enabled: z.boolean().optional(),
-        productId: z.string().nullable().optional(),
-        orderNumber: z.string().nullable().optional(),
-        intervalDays: z.number().int().min(1).max(365).optional(),
-        nextFireAt: z.string().datetime({ offset: true }).or(z.string().datetime()).nullable().optional(),
-      })
-      .parse(req.body)
+    const access = await resolveReminderAccess(req.user!.id, existing)
+
+    const body = z.object({
+      medicine: z.string().trim().min(1).max(120).optional(),
+      time: z.string().trim().min(1).max(80).optional(),
+      frequency: z.string().trim().min(1).max(80).optional(),
+      enabled: z.boolean().optional(),
+      productId: z.string().nullable().optional(),
+      orderNumber: z.string().nullable().optional(),
+      intervalDays: z.number().int().min(1).max(365).optional(),
+      nextFireAt: z.string().datetime({ offset: true }).or(z.string().datetime()).nullable().optional(),
+    }).parse(req.body)
+
     const updated = await prisma.reminder.update({
       where: { id: existing.id },
       data: {
-        customerId: existing.customerId ?? req.user!.id,
+        customerId: access.ownerId,
+        customerName: access.member.displayName,
+        familyMemberId: access.familyMemberId,
         ...(body.medicine != null ? { medicine: body.medicine } : {}),
         ...(body.time != null ? { time: body.time } : {}),
         ...(body.frequency != null ? { frequency: body.frequency } : {}),
@@ -174,43 +222,42 @@ reminderRouter.patch('/:id', async (req, res, next) => {
     next(error instanceof z.ZodError ? new HttpError(400, 'Check the reminder details') : error)
   }
 })
-
 reminderRouter.post('/:id/toggle', async (req, res, next) => {
   try {
     const existing = await prisma.reminder.findUnique({ where: { id: req.params.id } })
     if (!existing) throw new HttpError(404, 'Reminder not found')
-    const owned =
-      existing.customerId === req.user!.id ||
-      (!existing.customerId && existing.customerName.toLowerCase() === req.user!.name.toLowerCase())
-    if (!owned) throw new HttpError(403, 'You cannot change this reminder')
+    const access = await resolveReminderAccess(req.user!.id, existing)
+
     const updated = await prisma.reminder.update({
       where: { id: existing.id },
-      data: { enabled: !existing.enabled, customerId: existing.customerId ?? req.user!.id, snoozedUntil: null },
+      data: {
+        enabled: !existing.enabled,
+        customerId: access.ownerId,
+        customerName: access.member.displayName,
+        familyMemberId: access.familyMemberId,
+        snoozedUntil: null,
+      },
     })
     res.json({ id: updated.id, enabled: updated.enabled })
   } catch (error) {
     next(error)
   }
 })
-
 reminderRouter.post('/:id/snooze', async (req, res, next) => {
   try {
     const hours = z.object({ hours: z.number().int().min(1).max(72).default(4) }).parse(req.body).hours
     const existing = await prisma.reminder.findUnique({ where: { id: req.params.id } })
     if (!existing) throw new HttpError(404, 'Reminder not found')
-    const owned =
-      existing.customerId === req.user!.id ||
-      (!existing.customerId && existing.customerName.toLowerCase() === req.user!.name.toLowerCase())
-    if (!owned) throw new HttpError(403, 'You cannot change this reminder')
+    const access = await resolveReminderAccess(req.user!.id, existing)
 
     if (existing.kind === REORDER_KIND) {
       const updated = await snoozeReorderReminder({
-        customerId: req.user!.id,
+        customerId: access.ownerId,
         reminderId: existing.id,
         hours,
       })
       await notifyCustomer({
-        customerId: req.user!.id,
+        customerId: access.ownerId,
         type: 'reorder',
         title: 'Reorder reminder snoozed',
         body: `${updated.medicine} snoozed for ${hours} hours.`,
@@ -226,11 +273,13 @@ reminderRouter.post('/:id/snooze', async (req, res, next) => {
       data: {
         enabled: false,
         snoozedUntil,
-        customerId: existing.customerId ?? req.user!.id,
+        customerId: access.ownerId,
+        customerName: access.member.displayName,
+        familyMemberId: access.familyMemberId,
       },
     })
     await notifyCustomer({
-      customerId: req.user!.id,
+      customerId: access.ownerId,
       type: 'refill',
       title: 'Reminder snoozed',
       body: `${updated.medicine} is snoozed for ${hours} hours.`,
@@ -241,12 +290,16 @@ reminderRouter.post('/:id/snooze', async (req, res, next) => {
     next(error instanceof z.ZodError ? new HttpError(400, 'Check the snooze details') : error)
   }
 })
-
 reminderRouter.post('/:id/complete', async (req, res, next) => {
   try {
+    const existing = await prisma.reminder.findUnique({ where: { id: req.params.id } })
+    if (!existing) throw new HttpError(404, 'Reminder not found')
+
+    const access = await resolveReminderAccess(req.user!.id, existing)
+
     const updated = await completeReorderReminder({
-      customerId: req.user!.id,
-      reminderId: req.params.id,
+      customerId: access.ownerId,
+      reminderId: existing.id,
     })
     res.json({ reminder: mapReminder(updated) })
   } catch (error) {
@@ -258,10 +311,9 @@ reminderRouter.delete('/:id', async (req, res, next) => {
   try {
     const existing = await prisma.reminder.findUnique({ where: { id: req.params.id } })
     if (!existing) throw new HttpError(404, 'Reminder not found')
-    const owned =
-      existing.customerId === req.user!.id ||
-      (!existing.customerId && existing.customerName.toLowerCase() === req.user!.name.toLowerCase())
-    if (!owned) throw new HttpError(403, 'You cannot change this reminder')
+
+    await resolveReminderAccess(req.user!.id, existing)
+
     await prisma.reminder.delete({ where: { id: existing.id } })
     res.status(204).end()
   } catch (error) {

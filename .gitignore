@@ -8,6 +8,7 @@ uploads/**/*
 !uploads/.gitkeep
 
 private/
+private-backups/
 eng.traineddata
 tmp-*.mjs
 *.out.json

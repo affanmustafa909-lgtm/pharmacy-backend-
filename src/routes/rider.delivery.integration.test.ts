@@ -8,6 +8,8 @@ import { prisma } from '../lib/prisma.js'
 
 process.env.DELIVERY_OTP_REQUIRED = '0'
 process.env.DELIVERY_PROOF_REQUIRED = '0'
+process.env.DELIVERY_SIGNATURE_REQUIRED = '0'
+process.env.DELIVERY_GPS_REQUIRED = '0'
 
 const app = createApp()
 const suffix = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`
@@ -251,6 +253,16 @@ test('Confirm → Pickup → Deliver advances status; skip is rejected', async (
   const confirm = await api('POST', `/rider/orders/${orderNumber}/confirm`, { token, body: {} })
   assert.equal(confirm.status, 200)
   assert.equal(confirm.body?.status, 'preparing')
+
+  const blockedPickup = await api('POST', `/rider/orders/${orderNumber}/pickup`, { token, body: {} })
+  assert.equal(blockedPickup.status, 409)
+
+  const verify = await api('POST', `/rider/orders/${orderNumber}/verify-pickup`, {
+    token,
+    body: { code: orderNumber },
+  })
+  assert.equal(verify.status, 200)
+  assert.equal(verify.body?.ok, true)
 
   const pickup = await api('POST', `/rider/orders/${orderNumber}/pickup`, { token, body: {} })
   assert.equal(pickup.status, 200)

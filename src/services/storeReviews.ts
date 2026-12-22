@@ -125,3 +125,80 @@ export async function listMyStoreReviews(customerId: string) {
   })
   return reviews.map(mapStoreReview)
 }
+
+export async function listAdminStoreReviews(input: {
+  page?: number
+  limit?: number
+  rating?: number
+  storeId?: string
+  q?: string
+}) {
+  const page = Math.max(1, Math.floor(input.page || 1))
+  const limit = Math.min(50, Math.max(1, Math.floor(input.limit || 20)))
+  const q = input.q?.trim()
+  const where: Prisma.StoreReviewWhereInput = {
+    ...(input.storeId ? { storeId: input.storeId } : {}),
+    ...(input.rating && input.rating >= 1 && input.rating <= 5 ? { rating: input.rating } : {}),
+    ...(q
+      ? {
+          OR: [
+            { comment: { contains: q, mode: 'insensitive' } },
+            { order: { number: { contains: q, mode: 'insensitive' } } },
+            { store: { name: { contains: q, mode: 'insensitive' } } },
+            { customer: { name: { contains: q, mode: 'insensitive' } } },
+          ],
+        }
+      : {}),
+  }
+
+  const [total, rows] = await Promise.all([
+    prisma.storeReview.count({ where }),
+    prisma.storeReview.findMany({
+      where,
+      include: {
+        order: { select: { number: true, status: true } },
+        store: { select: { id: true, name: true, code: true } },
+        customer: { select: { id: true, name: true, email: true } },
+      },
+      orderBy: { createdAt: 'desc' },
+      skip: (page - 1) * limit,
+      take: limit,
+    }),
+  ])
+
+  return {
+    page,
+    limit,
+    total,
+    items: rows.map((r) => ({
+      ...mapStoreReview(r),
+      storeCode: r.store.code,
+      customerId: r.customer.id,
+      customerName: r.customer.name,
+      customerEmail: r.customer.email,
+      status: 'published' as const,
+    })),
+  }
+}
+
+export async function removeStoreReviewByAdmin(id: string) {
+  return prisma.$transaction(async (tx) => {
+    const existing = await tx.storeReview.findUnique({
+      where: { id },
+      include: {
+        order: { select: { number: true } },
+        store: { select: { id: true, name: true } },
+      },
+    })
+    if (!existing) throw new HttpError(404, 'Store review not found')
+    await tx.storeReview.delete({ where: { id } })
+    const storeRating = await recomputeStoreRating(tx, existing.storeId)
+    return {
+      deletedId: existing.id,
+      storeId: existing.storeId,
+      storeName: existing.store.name,
+      orderNumber: existing.order.number,
+      storeRating,
+    }
+  })
+}

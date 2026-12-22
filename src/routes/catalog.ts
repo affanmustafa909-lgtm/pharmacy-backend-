@@ -1,4 +1,7 @@
 
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import { randomUUID } from 'node:crypto'
 import { Router } from 'express'
 import multer from 'multer'
 import { z } from 'zod'
@@ -15,11 +18,16 @@ import {
 import { filterStoresAvailableToCustomer } from '../services/availableStores.js'
 import { getStoreOrderEligibility } from '../domain/storeAvailability.js'
 import { money } from '../services/money.js'
+import { notifyScanSafetyAlert } from '../services/notifications.js'
 import { normalizeMobileConfig } from '../services/mobileConfig.js'
 import { sellableStock } from '../services/inventory.js'
 import { findMedicineAlternatives } from '../services/medicineAlternatives.js'
 import { lookupProductByCode } from '../services/masterData.js'
 import { recognizeImageText } from '../services/scanOcr.js'
+import { scanAnalyzeRateLimit } from '../services/scanRateLimit.js'
+import { resolveBarcodeScan, resolveOcrIdentifyScan } from '../services/scanOrchestrator.js'
+import { resolveVisionProvider, visionCapabilityStatus } from '../services/visionProvider.js'
+import { getOfflineMedicineIndex } from '../services/offlineCatalog.js'
 
 export const catalogRouter = Router()
 
@@ -474,11 +482,44 @@ catalogRouter.get('/companies', async (req, res, next) => {
   }
 })
 
-/** Resolve a product by barcode, QR payload, or SKU. */
-catalogRouter.get('/lookup', async (req, res, next) => {
+/** Resolve a product by barcode, QR payload, or SKU. Public catalog lookup preserved. */
+catalogRouter.get('/lookup', optionalAuth, async (req, res, next) => {
   try {
     const code = String(req.query.code ?? '').trim()
     const storeId = String(req.query.storeId ?? '').trim() || undefined
+    if (!code) throw new HttpError(400, 'Enter a barcode, QR payload, or SKU')
+
+    // Authenticated customers get match classification + history via orchestrator.
+    if (req.user?.role === 'CUSTOMER') {
+      const resolved = await resolveBarcodeScan({
+        code,
+        storeId,
+        customerId: req.user.id,
+      })
+      await notifyScanSafetyAlert({
+        customerId: req.user.id,
+        safety: 'safety' in resolved ? resolved.safety : undefined,
+        scanKey: `barcode:${code}`,
+      })
+      if (resolved.matchStatus === 'exact' && resolved.exactMatch) {
+        return res.json({
+          product: resolved.exactMatch,
+          matchStatus: resolved.matchStatus,
+          matchLabel: resolved.matchLabel,
+          availability: resolved.availability,
+          pendingMedicine: resolved.pendingMedicine,
+        })
+      }
+      if (resolved.pendingMedicine) {
+        return res.status(404).json({
+          message: resolved.matchLabel,
+          matchStatus: resolved.matchStatus,
+          pendingMedicine: resolved.pendingMedicine,
+        })
+      }
+      throw new HttpError(404, resolved.matchLabel || 'No medicine matched this barcode, QR code, or SKU')
+    }
+
     const product = await lookupProductByCode({ code, storeId })
     if (!product) {
       throw new HttpError(404, 'No medicine matched this barcode, QR code, or SKU')
@@ -490,9 +531,58 @@ catalogRouter.get('/lookup', async (req, res, next) => {
         stock: availableStock,
         inStock: product.published && availableStock > 0 && !isExpired(product.expiry),
       },
+      matchStatus: 'exact',
+      matchLabel: 'Exact match (barcode)',
     })
   } catch (error) {
     next(error)
+  }
+})
+
+/** Offline barcode identity index (no live stock/price as current). */
+catalogRouter.get('/offline-index', optionalAuth, async (req, res, next) => {
+  try {
+    const storeId = String(req.query.storeId || '').trim() || undefined
+    const limit = Number(req.query.limit || 2000)
+    res.setHeader('Cache-Control', 'private, max-age=300')
+    res.json(
+      await getOfflineMedicineIndex({
+        storeId,
+        limit: Number.isFinite(limit) ? limit : 2000,
+      }),
+    )
+  } catch (error) {
+    next(error)
+  }
+})
+
+/** Authenticated barcode scan with history + pending intake foundations. */
+catalogRouter.post('/scan/barcode', optionalAuth, scanAnalyzeRateLimit({ max: 60 }), async (req, res, next) => {
+  try {
+    const body = z
+      .object({
+        code: z.string().trim().min(1).max(128),
+        storeId: z.string().trim().min(1).optional(),
+      })
+      .parse(req.body)
+    const customerId = req.user?.role === 'CUSTOMER' ? req.user.id : undefined
+    const resolved = await resolveBarcodeScan({
+      code: body.code,
+      storeId: body.storeId,
+      customerId,
+    })
+    await notifyScanSafetyAlert({
+      customerId,
+      safety: 'safety' in resolved ? resolved.safety : undefined,
+      scanKey: `barcode:${body.code}`,
+    })
+    res.json(resolved)
+  } catch (error) {
+    next(
+      error instanceof z.ZodError
+        ? new HttpError(400, error.issues[0]?.message || 'Check barcode')
+        : error,
+    )
   }
 })
 
@@ -761,41 +851,63 @@ catalogRouter.get('/products/:id/alternatives', async (req, res, next) => {
  * Identify a medicine from scan text / name query and return same-formula alternatives.
  * Used by mobile Scan and the customer / desk portals.
  */
-catalogRouter.post('/scan/identify', async (req, res, next) => {
-  try {
-    const body = z
-      .object({
-        productId: z.string().trim().min(1).optional(),
-        query: z.string().trim().max(200).optional(),
-        scannedText: z.string().trim().max(4000).optional(),
-        storeId: z.string().trim().min(1).optional(),
-        preferExact: z.boolean().optional(),
+catalogRouter.post(
+  '/scan/identify',
+  optionalAuth,
+  scanAnalyzeRateLimit({ max: 40 }),
+  async (req, res, next) => {
+    try {
+      const body = z
+        .object({
+          productId: z.string().trim().min(1).optional(),
+          query: z.string().trim().max(200).optional(),
+          scannedText: z.string().trim().max(4000).optional(),
+          storeId: z.string().trim().min(1).optional(),
+          preferExact: z.boolean().optional(),
+        })
+        .parse(req.body)
+
+      if (!body.productId && !body.query && !body.scannedText) {
+        throw new HttpError(400, 'Provide scanned text, a medicine name, or a product id')
+      }
+
+      // Preserve productId path via existing alternatives helper.
+      if (body.productId) {
+        const result = await findMedicineAlternatives({
+          productId: body.productId,
+          query: body.query,
+          scannedText: body.scannedText,
+          storeId: body.storeId,
+          preferExact: body.preferExact,
+        })
+        return res.json({ ...result, ...visionCapabilityStatus(), matchStatus: result.identified ? 'exact' : 'unidentified' })
+      }
+
+      const resolved = await resolveOcrIdentifyScan({
+        method: 'manual',
+        scannedText: body.scannedText,
+        query: body.query,
+        storeId: body.storeId,
+        customerId: req.user?.role === 'CUSTOMER' ? req.user.id : undefined,
       })
-      .parse(req.body)
-
-    if (!body.productId && !body.query && !body.scannedText) {
-      throw new HttpError(400, 'Provide scanned text, a medicine name, or a product id')
+      await notifyScanSafetyAlert({
+        customerId: req.user?.role === 'CUSTOMER' ? req.user.id : undefined,
+        safety: resolved.safety,
+        scanKey: `identify:${body.productId || body.query || body.scannedText || 'scan'}`.slice(0, 80),
+      })
+      res.json(resolved)
+    } catch (error) {
+      next(
+        error instanceof z.ZodError
+          ? new HttpError(400, error.issues[0]?.message || 'Check scan identify details')
+          : error,
+      )
     }
-
-    const result = await findMedicineAlternatives({
-      productId: body.productId,
-      query: body.query,
-      scannedText: body.scannedText,
-      storeId: body.storeId,
-      preferExact: body.preferExact,
-    })
-    res.json(result)
-  } catch (error) {
-    next(
-      error instanceof z.ZodError
-        ? new HttpError(400, error.issues[0]?.message || 'Check scan identify details')
-        : error,
-    )
-  }
-})
+  },
+)
 
 /** OCR a captured prescription / label image. Returns extracted text only — never invents medicine names. */
-catalogRouter.post('/scan/ocr', (req, res, next) => {
+catalogRouter.post('/scan/ocr', optionalAuth, scanAnalyzeRateLimit(), (req, res, next) => {
   scanImageUpload.single('image')(req, res, async (uploadError) => {
     try {
       if (uploadError) throw uploadError
@@ -809,10 +921,13 @@ catalogRouter.post('/scan/ocr', (req, res, next) => {
           'No readable text was found in this image. Try again with clearer focus and lighting.',
         )
       }
+      const { extractMedicineFieldsFromOcr } = await import('../services/scanFields.js')
       res.json({
         text: ocr.text,
         medicineHint: ocr.medicineHint,
         confidence: ocr.confidence,
+        extractedFields: extractMedicineFieldsFromOcr(ocr.text),
+        ...visionCapabilityStatus(),
       })
     } catch (error) {
       next(error)
@@ -824,7 +939,7 @@ catalogRouter.post('/scan/ocr', (req, res, next) => {
  * OCR an image, then identify same-formula alternatives from the extracted text.
  * Used by mobile camera/gallery scan so placeholder OCR is never required.
  */
-catalogRouter.post('/scan/analyze', (req, res, next) => {
+catalogRouter.post('/scan/analyze', optionalAuth, scanAnalyzeRateLimit(), (req, res, next) => {
   scanImageUpload.single('image')(req, res, async (uploadError) => {
     try {
       if (uploadError) throw uploadError
@@ -832,25 +947,66 @@ catalogRouter.post('/scan/analyze', (req, res, next) => {
         throw new HttpError(400, 'Capture or upload an image to scan')
       }
       const storeId = String(req.body?.storeId ?? '').trim() || undefined
-      const ocr = await recognizeImageText({ buffer: req.file.buffer })
-      if (!ocr.text) {
+      const visionProvider = resolveVisionProvider()
+      const [ocr, visionResult] = await Promise.all([
+        recognizeImageText({ buffer: req.file.buffer }),
+        visionProvider
+          ? visionProvider
+              .recognizeLabel({ imageBuffer: req.file.buffer, mimeType: req.file.mimetype })
+              .catch(() => null)
+          : Promise.resolve(null),
+      ])
+      const combinedText = [ocr.text, visionResult?.ok ? visionResult.text : '']
+        .filter(Boolean)
+        .join('\n')
+        .trim()
+      const combinedHint =
+        (visionResult?.ok ? visionResult.fields?.name || visionResult.fields?.genericName : '') ||
+        ocr.medicineHint ||
+        undefined
+      const isLowConfidenceVision = Boolean(visionResult?.ok && visionResult.confidenceLevel === 'low')
+
+      if (!combinedText && !combinedHint && !isLowConfidenceVision) {
         throw new HttpError(
           422,
-          'No readable text was found in this image. Try again with clearer focus and lighting.',
+          visionResult && !visionResult.ok && visionResult.errorMessage
+            ? `No readable text was found in this image. (${visionResult.errorMessage})`
+            : 'No readable text was found in this image. Try again with clearer focus and lighting.',
         )
       }
-      const identify = await findMedicineAlternatives({
-        scannedText: ocr.text,
-        query: ocr.medicineHint || undefined,
+      const resolved = await resolveOcrIdentifyScan({
+        method: visionResult?.ok ? 'vision' : 'ocr',
+        scannedText: combinedText,
+        query: combinedHint,
+        barcode: visionResult?.ok ? visionResult.barcode : null,
         storeId,
+        customerId: req.user?.role === 'CUSTOMER' ? req.user.id : undefined,
+        imageBuffer: req.file.buffer,
+        aiResult: visionResult,
       })
+      await notifyScanSafetyAlert({
+        customerId: req.user?.role === 'CUSTOMER' ? req.user.id : undefined,
+        safety: resolved.safety,
+        scanKey: `image:${resolved.pendingMedicine?.id || resolved.exactMatch?.id || 'scan'}`,
+      })
+      if (resolved.pendingMedicine?.id) {
+        const ext = req.file.mimetype === 'image/png' ? 'png' : 'jpg'
+        const filename = `${resolved.pendingMedicine.id}-${randomUUID().slice(0, 8)}.${ext}`
+        const dir = path.resolve(process.cwd(), 'uploads', 'scan-pending')
+        await fs.mkdir(dir, { recursive: true })
+        await fs.writeFile(path.join(dir, filename), req.file.buffer)
+        await prisma.pendingMedicine.updateMany({
+          where: { id: resolved.pendingMedicine.id, imageUrl: '' },
+          data: { imageUrl: filename },
+        })
+      }
       res.json({
         ocr: {
           text: ocr.text,
           medicineHint: ocr.medicineHint,
           confidence: ocr.confidence,
         },
-        ...identify,
+        ...resolved,
       })
     } catch (error) {
       next(error)

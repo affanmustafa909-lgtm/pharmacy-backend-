@@ -155,13 +155,36 @@ importRouter.post('/commit', async (req, res, next) => {
       }
       try {
         await assertStoreAccess(req.user!, n.storeId, { roles: ['OWNER', 'STORE_MANAGER'] })
+        const companyId = n.company
+          ? (
+              await prisma.company.upsert({
+                where: { name: n.company },
+                create: { name: n.company, code: '' },
+                update: {},
+                select: { id: true },
+              })
+            ).id
+          : null
+        const categoryId = n.category
+          ? (
+              await prisma.category.upsert({
+                where: { name: n.category },
+                create: { name: n.category },
+                update: {},
+                select: { id: true },
+              })
+            ).id
+          : null
         const data = {
           name: n.name,
           brand: n.brand,
+          companyId,
+          categoryId,
           genericName: n.genericName,
           strength: n.strength,
           category: n.category,
           unitLabel: n.unitLabel,
+          barcode: n.barcode || null,
           price: dec(n.price),
           stock: n.stock,
           description: n.description,
@@ -176,13 +199,19 @@ importRouter.post('/commit', async (req, res, next) => {
           async (tx) => {
             let productId = ''
             let previousStock = 0
-            const old =
+            let old =
               row.duplicate && body.duplicateStrategy === 'update'
                 ? await tx.product.findUnique({
                     where: { storeId_sku: { storeId: n.storeId, sku: n.sku } },
                     select: { id: true, stock: true },
                   })
                 : null
+            if (!old && row.duplicate && body.duplicateStrategy === 'update' && n.barcode) {
+              old = await tx.product.findFirst({
+                where: { storeId: n.storeId, barcode: n.barcode },
+                select: { id: true, stock: true },
+              })
+            }
             if (old) {
               await tx.product.update({ where: { id: old.id }, data })
               productId = old.id
@@ -199,6 +228,7 @@ importRouter.post('/commit', async (req, res, next) => {
                   storeId: n.storeId,
                   batchNumber: n.batch || `IMP-${row.rowNumber}`,
                   quantity: n.stock,
+                  ...(n.costPrice !== undefined ? { unitCost: dec(n.costPrice) } : {}),
                   expiry: n.expiry,
                 },
               })

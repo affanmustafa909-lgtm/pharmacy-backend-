@@ -11,6 +11,7 @@ import { normalizePakistanPhone, normalizePakistanRegion } from '../lib/pakistan
 import { prisma } from '../lib/prisma.js'
 import { requireAuth } from '../middleware/auth.js'
 import { formatAddressLine, geocodeStructuredAddress } from '../services/geocode.js'
+import { notifyCustomer } from '../services/notifications.js'
 import { loadStoreAccess, writeAudit } from '../services/permissions.js'
 
 const profilePhotoDir = path.resolve('uploads/profiles')
@@ -76,6 +77,7 @@ const profileUpdateSchema = z.object({
   dateOfBirth: z.string().trim().max(30).optional(),
   gender: z.string().trim().max(30).optional(),
   allergies: z.string().trim().max(300).optional(),
+  preferredLanguage: z.enum(['en', 'ur']).optional(),
 })
 
 async function buildUserPayload(user: {
@@ -88,11 +90,14 @@ async function buildUserPayload(user: {
   gender: string
   allergies: string
   profilePhoto: string | null
+  preferredLanguage?: string
   role: 'ADMIN' | 'STAFF' | 'CUSTOMER' | 'RIDER'
   storeId: string | null
   deskRole: 'OWNER' | 'STORE_MANAGER' | 'PHARMACIST' | 'ORDER_STAFF'
   canChangePrice: boolean
   canRefund: boolean
+  canVerifyMedicines?: boolean
+  canModerateProductReviews?: boolean
 }) {
   const access =
     user.role === 'RIDER'
@@ -130,12 +135,15 @@ async function buildUserPayload(user: {
       gender: user.gender,
       allergies: user.allergies,
       profilePhoto: user.profilePhoto,
+      preferredLanguage: user.preferredLanguage === 'ur' ? 'ur' : 'en',
       role: user.role,
       storeId: primaryStoreId,
       deskRole: user.role === 'ADMIN' ? 'OWNER' : user.deskRole,
       assignedStoreIds,
       canChangePrice: user.role === 'ADMIN' ? true : user.canChangePrice,
       canRefund: user.role === 'ADMIN' ? true : user.canRefund,
+      canVerifyMedicines: user.role === 'ADMIN' ? true : (user.canVerifyMedicines ?? false),
+      canModerateProductReviews: user.role === 'ADMIN' ? true : (user.canModerateProductReviews ?? false),
     },
   }
 }
@@ -157,6 +165,19 @@ const registerSchema = z.object({
 })
 
 export const authRouter = Router()
+
+authRouter.get('/stores', async (_req, res, next) => {
+  try {
+    const stores = await prisma.store.findMany({
+      where: { status: { not: 'archived' } },
+      select: { id: true, code: true, name: true, status: true },
+      orderBy: { name: 'asc' },
+    })
+    res.json({ stores })
+  } catch (error) {
+    next(error)
+  }
+})
 
 authRouter.post('/register', async (req, res, next) => {
   try {
@@ -181,7 +202,15 @@ authRouter.post('/register', async (req, res, next) => {
         dateOfBirth: body.dateOfBirth ?? '',
         gender: body.gender ?? '',
         allergies: body.allergies ?? '',
-        role: 'CUSTOMER',
+        familyMembers: {
+          create: {
+            displayName: body.name,
+            relationship: 'self',
+            gender: body.gender ?? '',
+            isSelf: true,
+          },
+        },
+role: 'CUSTOMER',
       },
     })
 
@@ -307,17 +336,13 @@ authRouter.post('/forgot-password', async (req, res, next) => {
       data: { passwordResetToken, passwordResetExpires },
     })
 
-    // No SMTP in local/dev — log the OTP and return it outside production for QA.
+    // No SMTP wired for password reset yet — log server-side only. Never return the code in API responses.
     console.info(`[password-reset] ${email} code=${code} expires=${passwordResetExpires.toISOString()}`)
-    const payload: { ok: true; message: string; expiresInMinutes: number; devCode?: string } = {
+    res.json({
       ok: true,
       message,
       expiresInMinutes: 15,
-    }
-    if (process.env.NODE_ENV !== 'production') {
-      payload.devCode = code
-    }
-    res.json(payload)
+    })
   } catch (error) {
     next(error instanceof z.ZodError ? new HttpError(400, 'Enter a valid email address') : error)
   }
@@ -363,6 +388,16 @@ authRouter.post('/reset-password', async (req, res, next) => {
       meta: { source: 'mobile_app' },
     }).catch(() => undefined)
 
+    if (user.role === 'CUSTOMER') {
+      await notifyCustomer({
+        customerId: user.id,
+        type: 'security',
+        title: 'Password reset',
+        body: 'Your Hera password was reset. If this was not you, contact the pharmacy immediately.',
+        data: { kind: 'password_reset', dedupeKey: `password_reset:${user.id}` },
+      })
+    }
+
     res.json({ ok: true, message: 'Password updated. You can sign in now.' })
   } catch (error) {
     next(
@@ -403,6 +438,13 @@ authRouter.post('/change-password', requireAuth, async (req, res, next) => {
       detail: 'Customer changed their password',
       meta: { source: 'mobile_app' },
     }).catch(() => undefined)
+    await notifyCustomer({
+      customerId: user.id,
+      type: 'security',
+      title: 'Password changed',
+      body: 'Your Hera password was changed. If this was not you, reset it and contact the pharmacy.',
+      data: { kind: 'password_change', dedupeKey: `password_change:${user.id}` },
+    })
     res.json({ ok: true, message: 'Password updated.' })
   } catch (error) {
     next(
@@ -447,6 +489,16 @@ authRouter.post('/change-credentials', requireAuth, async (req, res, next) => {
     }
     if (Object.keys(data).length > 0) await prisma.user.update({ where: { id: user.id }, data })
 
+    if (user.role === 'CUSTOMER' && Object.keys(data).length > 0) {
+      await notifyCustomer({
+        customerId: user.id,
+        type: 'security',
+        title: 'Account credentials updated',
+        body: 'Your Hera sign-in details were updated. If this was not you, contact the pharmacy immediately.',
+        data: { kind: 'credentials_change', dedupeKey: `credentials_change:${user.id}` },
+      })
+    }
+
     res.json({ ok: true })
   } catch (error) {
     next(error instanceof z.ZodError ? new HttpError(400, 'Enter a valid email and a password of at least 8 characters') : error)
@@ -455,18 +507,54 @@ authRouter.post('/change-credentials', requireAuth, async (req, res, next) => {
 
 authRouter.post('/login', async (req, res, next) => {
   try {
-    const body = z.object({
-      email: z.string().email(),
-      password: z.string().min(6),
-    }).parse(req.body)
+    // Rider app shows "Email / Phone" — accept either. Customers still sign in with email.
+    const body = z
+      .object({
+        email: z.string().trim().min(3).max(160).optional(),
+        phone: z.string().trim().min(6).max(40).optional(),
+        password: z.string().min(6),
+        portalMode: z.enum(['admin', 'store']).optional(),
+        storeId: z.string().trim().min(1).optional(),
+      })
+      .refine((value) => Boolean(value.email?.trim() || value.phone?.trim()), {
+        message: 'Enter your email or phone number',
+      })
+      .parse(req.body)
 
-    limit(body.email.toLowerCase())
-    const user = await prisma.user.findUnique({ where: { email: body.email.toLowerCase() } })
+    const email = body.email?.trim().toLowerCase() || ''
+    const phoneRaw = body.phone?.trim() || (!email.includes('@') ? body.email?.trim() || '' : '')
+    const phoneDigits = phoneRaw.replace(/\D/g, '')
+    const identifier = email || phoneRaw
+    limit(identifier.toLowerCase())
+
+    let user =
+      email && email.includes('@')
+        ? await prisma.user.findUnique({ where: { email } })
+        : null
+
+    // Phone lookup is RIDER-only so customer accounts are never matched by phone here.
+    if (!user && phoneDigits.length >= 6) {
+      user = await prisma.user.findFirst({
+        where: {
+          role: 'RIDER',
+          OR: [
+            { phone: phoneRaw },
+            { phone: phoneDigits },
+            { phone: { endsWith: phoneDigits.slice(-10) } },
+          ],
+        },
+        orderBy: { createdAt: 'asc' },
+      })
+    }
+
     if (!user) {
-      throw new HttpError(401, 'No account found. Please sign up first.', 'USER_NOT_FOUND')
+      throw new HttpError(401, 'Account not found.', 'USER_NOT_FOUND')
+    }
+    if (user.blocked) {
+      throw new HttpError(403, 'This account is inactive or blocked. Contact your administrator.', 'ACCOUNT_BLOCKED')
     }
     if (!(await checkPassword(body.password, user.passwordHash))) {
-      throw new HttpError(401, 'Email or password is incorrect', 'INVALID_CREDENTIALS')
+      throw new HttpError(401, 'Invalid credentials.', 'INVALID_CREDENTIALS')
     }
 
     if (user.role === 'RIDER') {
@@ -474,28 +562,72 @@ authRouter.post('/login', async (req, res, next) => {
         where: { userId: user.id },
       })
 
-      if (!rider) throw new HttpError(403, 'No rider profile found for this account')
+      if (!rider) {
+        throw new HttpError(403, 'Account not found.', 'USER_NOT_FOUND')
+      }
 
       if (rider.approvalStatus === 'pending') {
-        throw new HttpError(
-          403,
-          'Your rider application is pending admin approval. You can sign in after approval.',
-          'RIDER_PENDING',
-        )
+        throw new HttpError(403, 'Application pending approval.', 'RIDER_PENDING')
       }
 
       if (rider.approvalStatus === 'rejected') {
         throw new HttpError(
           403,
           rider.rejectedReason
-            ? `Rider application rejected: ${rider.rejectedReason}`
-            : 'Your rider application was rejected by admin.',
+            ? `Application rejected. ${rider.rejectedReason}`
+            : 'Application rejected.',
           'RIDER_REJECTED',
         )
       }
 
+      // Approved but deactivated or not yet assigned a pharmacy by admin.
       if (!rider.active || !rider.storeId) {
-        throw new HttpError(403, 'Your rider account is not assigned to a pharmacy yet')
+        throw new HttpError(403, 'Account inactive.', 'RIDER_INACTIVE')
+      }
+    }
+
+    if (user.role === 'STAFF') {
+      const staffAccess = await loadStoreAccess({
+        id: user.id,
+        role: user.role,
+        storeId: user.storeId,
+        email: user.email,
+        name: user.name,
+      })
+      if (staffAccess.length === 0) {
+        throw new HttpError(
+          403,
+          'No active pharmacy branch is assigned to this account. Contact your Super Admin.',
+        )
+      }
+      if (body.portalMode === 'store' && body.storeId) {
+        const targetStore = await prisma.store.findFirst({
+          where: { id: body.storeId, status: { not: 'archived' } },
+          select: { id: true, name: true },
+        })
+        if (!targetStore) {
+          throw new HttpError(404, 'Selected pharmacy branch was not found.')
+        }
+        if (!staffAccess.some((item) => item.storeId === targetStore.id)) {
+          throw new HttpError(
+            403,
+            `This account is not assigned to ${targetStore.name}. Please select your assigned pharmacy branch.`,
+          )
+        }
+      }
+    } else if (body.portalMode === 'store') {
+      if (user.role !== 'ADMIN') {
+        throw new HttpError(403, 'Store Portal is restricted to pharmacy staff and administrators.')
+      }
+      if (!body.storeId) {
+        throw new HttpError(400, 'Select your pharmacy branch to sign in.')
+      }
+      const targetStore = await prisma.store.findFirst({
+        where: { id: body.storeId, status: { not: 'archived' } },
+        select: { id: true },
+      })
+      if (!targetStore) {
+        throw new HttpError(404, 'Selected pharmacy branch was not found.')
       }
     }
 
@@ -515,7 +647,7 @@ authRouter.post('/login', async (req, res, next) => {
   } catch (error) {
     next(
       error instanceof z.ZodError
-        ? new HttpError(400, 'Enter a valid email and password')
+        ? new HttpError(400, error.issues[0]?.message || 'Enter a valid email/phone and password')
         : error,
     )
   }
@@ -640,6 +772,9 @@ authRouter.patch('/me', requireAuth, async (req, res, next) => {
         ...(body.dateOfBirth !== undefined ? { dateOfBirth: body.dateOfBirth } : {}),
         ...(body.gender !== undefined ? { gender: body.gender } : {}),
         ...(body.allergies !== undefined ? { allergies: body.allergies } : {}),
+        ...(body.preferredLanguage !== undefined
+          ? { preferredLanguage: body.preferredLanguage }
+          : {}),
       },
     })
 
@@ -661,14 +796,32 @@ authRouter.patch('/me', requireAuth, async (req, res, next) => {
   }
 })
 
-/** Public list of pharmacies riders can apply for (admin still assigns on approval). */
+/**
+ * Public list of pharmacies riders can prefer during registration.
+ * Preference only — admin still assigns the working store on approval.
+ * Do not require acceptingOrders: registration preference is broader than live checkout.
+ */
+async function listRiderApplyStores() {
+  return prisma.store.findMany({
+    where: { status: 'active' },
+    select: { id: true, name: true, address: true, city: true },
+    orderBy: [{ city: 'asc' }, { name: 'asc' }],
+  })
+}
+
+authRouter.get('/rider/apply-stores', async (_req, res, next) => {
+  try {
+    const stores = await listRiderApplyStores()
+    res.json({ stores })
+  } catch (error) {
+    next(error)
+  }
+})
+
+/** @deprecated Prefer GET /auth/rider/apply-stores — kept for older Rider app builds. */
 authRouter.get('/rider/stores', async (_req, res, next) => {
   try {
-    const stores = await prisma.store.findMany({
-      where: { status: 'active', acceptingOrders: true },
-      select: { id: true, name: true, address: true, city: true },
-      orderBy: { name: 'asc' },
-    })
+    const stores = await listRiderApplyStores()
     res.json({ stores })
   } catch (error) {
     next(error)
@@ -719,6 +872,12 @@ authRouter.post(
       })
       if (!preferredStore) throw new HttpError(400, 'Preferred pharmacy was not found')
 
+      // preferredStoreId is a preference only — do not activate or authorize this store.
+      // Keep storeId as the preference so Admin Rider Management can see it; active stays false
+      // and approvalStatus stays pending until an admin approves and (re)assigns.
+      const preferenceNote = `Preferred pharmacy: ${preferredStore.name} (${preferredStore.id})`
+      const notes = [body.notes?.trim(), preferenceNote].filter(Boolean).join('\n')
+
       const passwordHash = await hashPassword(body.password)
       const user = await prisma.user.create({
         data: {
@@ -727,18 +886,20 @@ authRouter.post(
           name: body.name,
           phone: body.phone,
           role: 'RIDER',
-          storeId: preferredStore.id,
+          // No operational store until admin approval assigns one.
+          storeId: null,
         },
       })
 
       const rider = await prisma.rider.create({
         data: {
           userId: user.id,
+          // Preference visible in admin list via store relation; not operational until approved+active.
           storeId: preferredStore.id,
           name: body.name,
           phone: body.phone,
           vehicle: body.vehicle?.trim() || 'Bike',
-          notes: body.notes ?? '',
+          notes,
           active: false,
           isPrimary: false,
           approvalStatus: 'pending',

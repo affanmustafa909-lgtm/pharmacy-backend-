@@ -36,23 +36,34 @@ function monthKey(date: Date) {
   return `${date.getFullYear()}-${date.getMonth()}`
 }
 
-function delta(current: number, previous: number) {
-  if (previous === 0) return current === 0 ? 0 : 100
+export function computeDelta(current: number, previous: number): number | null {
+  if (!Number.isFinite(previous) || !Number.isFinite(current)) return null
+  if (previous === 0) return current === 0 ? 0 : null
   return Math.round(((current - previous) / previous) * 1000) / 10
+}
+
+export function isPrescriptionOrder(order: {
+  prescriptionNumber?: string | null
+  items: Array<{ name: string; product?: { rxRequired?: boolean | null } | null }>
+}) {
+  if (order.prescriptionNumber && order.prescriptionNumber.trim().length > 0) return true
+  return order.items.some(
+    (item) => item.product?.rxRequired === true || item.name.toLowerCase().includes('loradine'),
+  )
 }
 
 function emptyMetrics() {
   return {
     netSales: 0,
-    salesDelta: 0,
+    salesDelta: 0 as number | null,
     ordersToday: 0,
-    ordersDelta: 0,
+    ordersDelta: 0 as number | null,
     refunds: 0,
-    refundsDelta: 0,
+    refundsDelta: 0 as number | null,
     rxRevenue: 0,
-    rxDelta: 0,
+    rxDelta: 0 as number | null,
     retailRevenue: 0,
-    retailDelta: 0,
+    retailDelta: 0 as number | null,
     dispensed: 0,
     capacity: 1500,
   }
@@ -97,7 +108,7 @@ export async function buildSnapshot(actor: AuthUser) {
           customer: true,
           store: true,
           rider: true,
-          items: true,
+          items: { include: { product: { select: { rxRequired: true } } } },
           charges: true,
           paymentTransaction: true,
           activities: { orderBy: { createdAt: 'asc' } },
@@ -108,14 +119,24 @@ export async function buildSnapshot(actor: AuthUser) {
       }),
       prisma.prescription.findMany({ where: storeFilter, include: { store: true, reviewer: true }, orderBy: { submittedAt: 'desc' }, take: 100 }),
       prisma.user.findMany({
-        where: { role: 'CUSTOMER' },
+        where: allowedIds
+          ? {
+              role: 'CUSTOMER',
+              OR: [
+                { orders: { some: storeFilter } },
+                { creditAccounts: { some: storeFilter } },
+              ],
+            }
+          : { role: 'CUSTOMER' },
         include: {
           orders: { where: storeFilter },
           addresses: { orderBy: [{ isDefault: 'desc' }, { label: 'asc' }] },
         },
         orderBy: { createdAt: 'desc' },
       }),
-      prisma.reminder.findMany({ orderBy: { medicine: 'asc' } }),
+      allowedIds && allowedIds.length === 0
+        ? Promise.resolve([])
+        : prisma.reminder.findMany({ orderBy: { medicine: 'asc' } }),
       prisma.campaign.findMany(),
       prisma.careEvent.findMany({ orderBy: { createdAt: 'desc' }, take: 20 }),
       prisma.messageThread.findMany({
@@ -123,7 +144,9 @@ export async function buildSnapshot(actor: AuthUser) {
         include: { customer: true, store: true, messages: { orderBy: { createdAt: 'asc' } } },
       }),
       prisma.notice.findMany({ where: noticeWhere, orderBy: { createdAt: 'desc' }, take: 40 }),
-      prisma.payout.findMany({ orderBy: { createdAt: 'desc' }, take: 20 }),
+      allowedIds
+        ? Promise.resolve([])
+        : prisma.payout.findMany({ orderBy: { createdAt: 'desc' }, take: 20 }),
       prisma.setting.findUnique({ where: { id: 'default' } }),
       prisma.promoCode.findMany({ orderBy: { code: 'asc' } }),
       prisma.inventoryBatch.findMany({ where: storeFilter, take: 500 }),
@@ -164,13 +187,16 @@ export async function buildSnapshot(actor: AuthUser) {
   }
   chart.all = monthLabels.map((item) => ({ month: item.month, sales: 0, returns: 0 }))
 
-  const monthTotals = new Map<string, { sales: number; refunds: number }>()
+  type MonthBucket = { sales: number; orders: number; rx: number; retail: number; refunds: number }
+  const emptyMonthBucket = (): MonthBucket => ({ sales: 0, orders: 0, rx: 0, retail: 0, refunds: 0 })
+  const monthTotals = new Map<string, MonthBucket>()
   for (const order of orders) {
     const created = order.createdAt
     const key = monthKey(created)
     const total = money(order.total)
     const bucket = metrics[order.storeId] ?? metrics.all
     const cancelled = order.status === 'cancelled'
+    const rxOrder = isPrescriptionOrder(order)
     if (!cancelled) {
       bucket.netSales += total
       metrics.all.netSales += total
@@ -178,7 +204,7 @@ export async function buildSnapshot(actor: AuthUser) {
         bucket.ordersToday += total
         metrics.all.ordersToday += total
       }
-      if (order.items.some((item) => item.name.toLowerCase().includes('loradine'))) {
+      if (rxOrder) {
         bucket.rxRevenue += total
         metrics.all.rxRevenue += total
       } else {
@@ -193,13 +219,26 @@ export async function buildSnapshot(actor: AuthUser) {
       bucket.refunds += total
       metrics.all.refunds += total
     }
-    const current = monthTotals.get(`${order.storeId}:${key}`) ?? { sales: 0, refunds: 0 }
-    if (cancelled) current.refunds += total
-    else current.sales += total
+    const current = monthTotals.get(`${order.storeId}:${key}`) ?? emptyMonthBucket()
+    if (cancelled) {
+      current.refunds += total
+    } else {
+      current.sales += total
+      current.orders += 1
+      if (rxOrder) current.rx += total
+      else current.retail += total
+    }
     monthTotals.set(`${order.storeId}:${key}`, current)
-    const allCurrent = monthTotals.get(`all:${key}`) ?? { sales: 0, refunds: 0 }
-    if (cancelled) allCurrent.refunds += total
-    else allCurrent.sales += total
+
+    const allCurrent = monthTotals.get(`all:${key}`) ?? emptyMonthBucket()
+    if (cancelled) {
+      allCurrent.refunds += total
+    } else {
+      allCurrent.sales += total
+      allCurrent.orders += 1
+      if (rxOrder) allCurrent.rx += total
+      else allCurrent.retail += total
+    }
     monthTotals.set(`all:${key}`, allCurrent)
     const series = chart[order.storeId]
     const point = series?.find((_item, index) => monthLabels[index]?.key === key)
@@ -215,15 +254,18 @@ export async function buildSnapshot(actor: AuthUser) {
   }
 
   for (const id of Object.keys(metrics)) {
-    const current = monthTotals.get(`${id}:${thisMonth}`)?.sales ?? 0
-    const previous = monthTotals.get(`${id}:${prevKey}`)?.sales ?? 0
-    metrics[id].salesDelta = delta(current, previous)
-    metrics[id].ordersDelta = metrics[id].salesDelta
-    metrics[id].rxDelta = metrics[id].salesDelta
-    metrics[id].retailDelta = metrics[id].salesDelta
-    metrics[id].refundsDelta = delta(monthTotals.get(`${id}:${thisMonth}`)?.refunds ?? 0, monthTotals.get(`${id}:${prevKey}`)?.refunds ?? 0)
+    const current = monthTotals.get(`${id}:${thisMonth}`) ?? emptyMonthBucket()
+    const previous = monthTotals.get(`${id}:${prevKey}`) ?? emptyMonthBucket()
+    metrics[id].salesDelta = computeDelta(current.sales, previous.sales)
+    metrics[id].ordersDelta = computeDelta(current.orders, previous.orders)
+    metrics[id].rxDelta = computeDelta(current.rx, previous.rx)
+    metrics[id].retailDelta = computeDelta(current.retail, previous.retail)
+    metrics[id].refundsDelta = computeDelta(current.refunds, previous.refunds)
     metrics[id].netSales = Math.round(metrics[id].netSales * 100) / 100
     metrics[id].ordersToday = Math.round(metrics[id].ordersToday * 100) / 100
+    metrics[id].rxRevenue = Math.round(metrics[id].rxRevenue * 100) / 100
+    metrics[id].retailRevenue = Math.round(metrics[id].retailRevenue * 100) / 100
+    metrics[id].refunds = Math.round(metrics[id].refunds * 100) / 100
   }
 
   const initials = actor.name.split(' ').map((part) => part[0]).slice(0, 2).join('').toUpperCase()
@@ -254,6 +296,8 @@ export async function buildSnapshot(actor: AuthUser) {
       assignedStoreIds: actor.role === 'ADMIN' ? stores.map((store) => store.id) : assignedStoreIds,
       canChangePrice: actor.role === 'ADMIN' ? true : primaryAccess?.canChangePrice ?? false,
       canRefund: actor.role === 'ADMIN' ? true : primaryAccess?.canRefund ?? false,
+      canVerifyMedicines: actor.role === 'ADMIN' ? true : primaryAccess?.canVerifyMedicines ?? false,
+      canModerateProductReviews: actor.role === 'ADMIN' ? true : primaryAccess?.canModerateProductReviews ?? false,
       initials,
     },
     dashboardCounts: {
@@ -269,7 +313,11 @@ export async function buildSnapshot(actor: AuthUser) {
       code: store.code,
       name: store.name.replace('Hera ', ''),
       revenue: Math.round(metrics[store.id]?.netSales ?? 0),
-      delta: `${(metrics[store.id]?.salesDelta ?? 0) >= 0 ? '↑' : '↓'} ${Math.abs(metrics[store.id]?.salesDelta ?? 0)}% this month`,
+      delta: (() => {
+        const d = metrics[store.id]?.salesDelta
+        if (d == null) return 'New this month'
+        return `${d >= 0 ? '↑' : '↓'} ${Math.abs(d)}% this month`
+      })(),
       active: store.isOpen,
     })),
     orders: orders.slice(0, 50).map((order) => ({
@@ -331,6 +379,18 @@ export async function buildSnapshot(actor: AuthUser) {
         emailError: order.deliveryOtpEmailError || null,
         proofRequired: process.env.DELIVERY_PROOF_REQUIRED === '1',
         proofCount: order.deliveryProofs?.length ?? 0,
+        photoCount: (order.deliveryProofs ?? []).filter(
+          (p) => (p as { kind?: string }).kind !== 'signature' && (p as { kind?: string }).kind !== 'failed_evidence',
+        ).length,
+        signatureCount: (order.deliveryProofs ?? []).filter(
+          (p) => (p as { kind?: string }).kind === 'signature',
+        ).length,
+        signatureRequired: process.env.DELIVERY_SIGNATURE_REQUIRED !== '0',
+        gpsRequired: process.env.DELIVERY_GPS_REQUIRED !== '0',
+        gpsVerified:
+          Boolean((order as { podGpsVerified?: boolean }).podGpsVerified) ||
+          (order.deliveryProofs ?? []).some((p) => (p as { gpsVerified?: boolean }).gpsVerified),
+        deliveredAt: order.deliveredAt?.toISOString() ?? null,
       },
       createdAt: order.createdAt.toISOString(),
       productSubtotal: money(order.productSubtotal),

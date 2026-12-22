@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import ExcelJS from 'exceljs'
+import JSZip from 'jszip'
 import { isExpired, isValidExpiry, normalizeExpiry } from '../lib/expiry.js'
 import { prisma } from '../lib/prisma.js'
 import { HttpError } from '../lib/http.js'
@@ -9,12 +10,15 @@ import { HttpError } from '../lib/http.js'
 export const IMPORT_FIELDS = [
   'storeCode',
   'sku',
+  'barcode',
   'name',
   'brand',
+  'company',
   'genericName',
   'strength',
   'category',
   'unitLabel',
+  'costPrice',
   'price',
   'stock',
   'description',
@@ -31,12 +35,15 @@ export interface NormalizedProduct {
   storeCode: string
   storeId: string
   sku: string
+  barcode: string
   name: string
   brand: string
+  company: string
   genericName: string
   strength: string
   category: string
   unitLabel: string
+  costPrice: number
   price: number
   stock: number
   description: string
@@ -59,28 +66,46 @@ const HEADER_ALIASES: Record<string, ImportField> = {
   storecode: 'storeCode',
   store: 'storeCode',
   sku: 'sku',
+  barcode: 'barcode',
+  bar: 'barcode',
+  ean: 'barcode',
+  upc: 'barcode',
   name: 'name',
   product: 'name',
   productname: 'name',
+  medicinename: 'name',
+  medicine: 'name',
   brand: 'brand',
+  company: 'company',
+  manufacturer: 'company',
   genericname: 'genericName',
   generic: 'genericName',
   strength: 'strength',
   category: 'category',
   unitlabel: 'unitLabel',
+  dosageform: 'unitLabel',
+  form: 'unitLabel',
   pack: 'unitLabel',
+  costprice: 'costPrice',
+  purchaseprice: 'costPrice',
+  purchasepricepkr: 'costPrice',
   price: 'price',
   productprice: 'price',
+  saleprice: 'price',
+  salepricepkr: 'price',
   stock: 'stock',
   qty: 'stock',
   quantity: 'stock',
+  stockquantity: 'stock',
   description: 'description',
   rxrequired: 'rxRequired',
   prescription: 'rxRequired',
   onlinesale: 'onlineSale',
   online: 'onlineSale',
   batch: 'batch',
+  batchnumber: 'batch',
   expiry: 'expiry',
+  expirydate: 'expiry',
   expiration: 'expiry',
   imageurl: 'imageUrl',
   image: 'imageUrl',
@@ -205,9 +230,13 @@ export async function previewRows(
   const byCode = new Map(stores.map((store) => [store.code.toLowerCase(), store]))
   const byId = new Map(stores.map((store) => [store.id, store]))
   const forcedStore = forcedStoreId ? byId.get(forcedStoreId) ?? null : null
-  const existing = await prisma.product.findMany({ select: { storeId: true, sku: true } })
+  const existing = await prisma.product.findMany({ select: { storeId: true, sku: true, barcode: true } })
   const existingKeys = new Set(existing.map((item) => `${item.storeId}:${item.sku.toLowerCase()}`))
+  const existingBarcodes = new Set(
+    existing.filter((item) => item.barcode).map((item) => `${item.storeId}:${item.barcode!.toLowerCase()}`),
+  )
   const seen = new Set<string>()
+  const seenBarcodes = new Set<string>()
   let lastStoreCode = forcedStore?.code ?? ''
 
   return rawRows.map((raw, index) => {
@@ -221,7 +250,10 @@ export async function previewRows(
     const storeCode = rawStoreCode || lastStoreCode || forcedStore?.code || ''
     if (storeCode) lastStoreCode = storeCode
     const name = read('name')
+    const barcode = read('barcode')
     const sku = read('sku') || (name ? slugSku(name, index + 2) : '')
+    const costRaw = read('costPrice')
+    const costPrice = costRaw ? parsePrice(costRaw) : 0
     const price = parsePrice(read('price'))
     const stock = parseStock(read('stock'))
     const matchedByCode = storeCode ? byCode.get(storeCode.toLowerCase()) : undefined
@@ -236,6 +268,9 @@ export async function previewRows(
     }
     if (!sku) errors.push('SKU is required')
     if (!name) errors.push('Name is required')
+    if (costRaw && (!Number.isFinite(costPrice) || costPrice < 0)) {
+      errors.push('Purchase price must be a number (0 or more)')
+    }
     if (!Number.isFinite(price) || price < 0) errors.push('Price must be a number (0 or more)')
     if (!Number.isFinite(stock)) errors.push('Stock must be a whole number (0 or more)')
     if (!isValidImage(imageUrl)) errors.push('Image must be a web link (http/https) or an embedded picture')
@@ -247,8 +282,13 @@ export async function previewRows(
     let duplicate = false
     if (store && sku) {
       const key = `${store.id}:${sku.toLowerCase()}`
-      duplicate = existingKeys.has(key) || seen.has(key)
+      const bKey = barcode ? `${store.id}:${barcode.toLowerCase()}` : ''
+      if (bKey && seenBarcodes.has(bKey)) {
+        errors.push(`Duplicate barcode ${barcode} in this file`)
+      }
+      duplicate = existingKeys.has(key) || seen.has(key) || (Boolean(bKey) && existingBarcodes.has(bKey))
       seen.add(key)
+      if (bKey) seenBarcodes.add(bKey)
     }
     const normalized =
       errors.length === 0 && store
@@ -256,12 +296,15 @@ export async function previewRows(
             storeCode: store.code,
             storeId: store.id,
             sku,
+            barcode,
             name,
             brand: read('brand') || 'hera.',
+            company: read('company'),
             genericName: read('genericName'),
             strength: read('strength'),
             category: read('category') || 'Medicines',
             unitLabel: read('unitLabel') || '1 unit',
+            costPrice: Number.isFinite(costPrice) ? costPrice : 0,
             price,
             stock,
             description: read('description'),
@@ -288,7 +331,20 @@ export async function workbookFromUpload(buffer: Buffer) {
   try {
     await workbook.xlsx.load(buffer as unknown as ExcelJS.Buffer)
   } catch {
-    throw new HttpError(400, 'Could not read that file. Save it as .xlsx and try again.')
+    try {
+      const zip = await JSZip.loadAsync(buffer)
+      for (const name of Object.keys(zip.files)) {
+        if (/^xl\/worksheets\/sheet\d+\.xml$/.test(name)) {
+          const xml = await zip.file(name)!.async('string')
+          const cleaned = xml.replace(/<tableParts\b[^>]*>[\s\S]*?<\/tableParts>/g, '')
+          zip.file(name, cleaned)
+        }
+      }
+      const cleanBuffer = await zip.generateAsync({ type: 'nodebuffer' })
+      await workbook.xlsx.load(cleanBuffer as unknown as ExcelJS.Buffer)
+    } catch {
+      throw new HttpError(400, 'Could not read that file. Save it as .xlsx and try again.')
+    }
   }
   const sheet = workbook.worksheets[0]
   if (!sheet) throw new HttpError(400, 'The workbook has no sheets')

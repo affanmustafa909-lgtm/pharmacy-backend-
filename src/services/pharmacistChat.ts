@@ -1,6 +1,7 @@
 import type { AuthUser } from '../lib/auth.js'
 import { HttpError } from '../lib/http.js'
 import { prisma } from '../lib/prisma.js'
+import { notifyCustomer } from './notifications.js'
 import { accessibleStoreIds, assertStoreAccess } from './permissions.js'
 
 export const PHARMACIST_MESSAGE_MAX = 1000
@@ -291,6 +292,18 @@ export async function sendStaffMessage(input: {
   await prisma.messageThread.update({
     where: { id: thread.id },
     data: { unread: 0, online: true },
+  })
+
+  await notifyCustomer({
+    customerId: thread.customerId,
+    type: 'pharmacist_message',
+    title: 'Pharmacist reply',
+    body: 'Your pharmacist sent a new message. Open the conversation to read it.',
+    data: {
+      kind: 'pharmacist_message',
+      threadId: thread.id,
+      ...(thread.storeId ? { storeId: thread.storeId } : {}),
+    },
   })
 
   return mapChatMessage(created)

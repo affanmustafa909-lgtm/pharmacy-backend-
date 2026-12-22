@@ -3,6 +3,7 @@ import { Router } from 'express'
 import fs from 'node:fs'
 import path from 'node:path'
 import multer from 'multer'
+import ExcelJS from 'exceljs'
 import { z } from 'zod'
 import type { ChargeKind, PercentBase, Prisma } from '@prisma/client'
 import { assertChargeRule } from '../domain/charges.js'
@@ -13,6 +14,7 @@ import { resolveUploadPath, sendPrivateFile } from '../lib/privateUpload.js'
 import { prisma } from '../lib/prisma.js'
 import { requireAuth, requireRole } from '../middleware/auth.js'
 import { dec, money } from '../services/money.js'
+import { dec2, postCodReconcileJournal } from '../services/accounting.js'
 import {
   getActiveCurrencyConfig,
   invalidateCurrencyCache,
@@ -22,9 +24,14 @@ import {
 import { normalizeMobileConfig } from '../services/mobileConfig.js'
 import { listAdminCodSubmissions, reconcileCodSubmission } from '../services/codCash.js'
 import { assertOtpReadyForDelivery } from '../services/deliveryOtp.js'
-import { assertProofReadyForDelivery, resolveProofFile } from '../services/deliveryProof.js'
+import {
+  assertProofReadyForDelivery,
+  countPodEvidence,
+  resolveProofFile,
+} from '../services/deliveryProof.js'
 import {
   notifyCustomer,
+  notifyCustomersWithOpenOrders,
   notifyRiderInbox,
   revokeActionableRiderOrderNotifications,
 } from '../services/notifications.js'
@@ -32,6 +39,7 @@ import { assertStatusTransition } from '../services/orderStatus.js'
 import {
   accessibleStoreIds,
   assertStoreAccess,
+  assertSuperAdmin,
   canManageOrders,
   canReviewPrescriptions,
   writeAudit,
@@ -90,6 +98,7 @@ const productInput = z.object({
   published: z.boolean().optional(),
   lowStockAlerts: z.boolean().optional(),
   imageUrl: z.string().max(500).optional(),
+  medicineId: z.string().trim().min(1).optional(),
 })
 
 const chargeInput = z.object({
@@ -180,27 +189,54 @@ adminRouter.get('/products', async (req, res, next) => {
     const { page, pageSize, skip } = pageParams(
       req.query as Record<string, unknown>,
     )
-  const q = String(req.query.q ?? '').trim()
-  const storeId = String(req.query.storeId ?? '')
-  const categoryId = String(req.query.categoryId ?? '').trim()
-  const companyId = String(req.query.companyId ?? '').trim()
-  const category = String(req.query.category ?? '').trim()
-  const barcode = String(req.query.barcode ?? '').trim()
+    const q = String(req.query.q ?? '').trim()
+    const storeId = String(req.query.storeId ?? '')
+    const categoryId = String(req.query.categoryId ?? '').trim()
+    const companyId = String(req.query.companyId ?? '').trim()
+    const company = String(req.query.company ?? '').trim()
+    const category = String(req.query.category ?? '').trim()
+    const barcode = String(req.query.barcode ?? '').trim()
+    const stockFilter = String(req.query.stockFilter ?? '').trim()
+    const sort = String(req.query.sort ?? 'name_asc').trim()
 
     if (storeId) await assertStoreAccess(req.user!, storeId)
 
     const allowed = await accessibleStoreIds(req.user!)
 
-  const where: Prisma.ProductWhereInput = {
+    let lowThreshold = 12
+    if (stockFilter === 'low') {
+      const setting = await prisma.setting.findUnique({
+        where: { id: 'default' },
+        select: { lowStockThreshold: true },
+      })
+      lowThreshold = setting?.lowStockThreshold ?? 12
+    }
+
+    const where: Prisma.ProductWhereInput = {
       ...(allowed
         ? { storeId: { in: allowed.length ? allowed : ['__none__'] } }
         : {}),
-    ...(storeId ? { storeId } : {}),
-    ...(categoryId ? { categoryId } : {}),
-    ...(companyId ? { companyId } : {}),
-    ...(category ? { category: { equals: category, mode: 'insensitive' } } : {}),
-    ...(barcode ? { barcode } : {}),
-    ...(q
+      ...(storeId ? { storeId } : {}),
+      ...(categoryId ? { categoryId } : {}),
+      ...(companyId ? { companyId } : {}),
+      ...(company
+        ? {
+            OR: [
+              { company: { name: { equals: company, mode: 'insensitive' } } },
+              { brand: { equals: company, mode: 'insensitive' } },
+            ],
+          }
+        : {}),
+      ...(category ? { category: { equals: category, mode: 'insensitive' } } : {}),
+      ...(barcode ? { barcode } : {}),
+      ...(stockFilter === 'out'
+        ? { stock: { lte: 0 } }
+        : stockFilter === 'in_stock'
+          ? { stock: { gt: 0 } }
+          : stockFilter === 'low'
+            ? { lowStockAlerts: true, stock: { gt: 0, lte: lowThreshold } }
+            : {}),
+      ...(q
         ? {
             OR: [
               { name: { contains: q, mode: 'insensitive' } },
@@ -211,19 +247,55 @@ adminRouter.get('/products', async (req, res, next) => {
               { barcode: { contains: q, mode: 'insensitive' } },
             ],
           }
-      : {}),
-  }
+        : {}),
+    }
 
-  const [total, items] = await Promise.all([
-    prisma.product.count({ where }),
-      prisma.product.findMany({
-        where,
+    const orderBy: Prisma.ProductOrderByWithRelationInput[] =
+      sort === 'name_desc'
+        ? [{ name: 'desc' }, { id: 'asc' }]
+        : sort === 'stock_asc'
+          ? [{ stock: 'asc' }, { id: 'asc' }]
+          : sort === 'stock_desc'
+            ? [{ stock: 'desc' }, { id: 'asc' }]
+            : sort === 'price_asc'
+              ? [{ price: 'asc' }, { id: 'asc' }]
+              : sort === 'price_desc'
+                ? [{ price: 'desc' }, { id: 'asc' }]
+                : [{ name: 'asc' }, { id: 'asc' }]
+
+    let total = 0
+    let items = []
+    if (stockFilter === 'expiring' || stockFilter === 'expired') {
+      const candidates = await prisma.product.findMany({
+        where: { ...where, stock: { gt: 0 } },
         include: { store: true, categoryRef: true, company: true },
-        orderBy: { name: 'asc' },
-        skip,
-        take: pageSize,
-      }),
-    ])
+        orderBy,
+      })
+      const filtered = candidates.filter((p) => {
+        const exp = isExpired(p.expiry)
+        if (stockFilter === 'expired') return exp
+        if (exp) return false
+        const parsed = new Date(p.expiry)
+        if (Number.isNaN(parsed.getTime())) return false
+        const days = Math.ceil((parsed.getTime() - Date.now()) / 86400000)
+        return days >= 0 && days <= 90
+      })
+      total = filtered.length
+      items = filtered.slice(skip, skip + pageSize)
+    } else {
+      const result = await Promise.all([
+        prisma.product.count({ where }),
+        prisma.product.findMany({
+          where,
+          include: { store: true, categoryRef: true, company: true },
+          orderBy,
+          skip,
+          take: pageSize,
+        }),
+      ])
+      total = result[0]
+      items = result[1]
+    }
 
   res.json({
     page,
@@ -265,6 +337,101 @@ adminRouter.get('/products', async (req, res, next) => {
   }
 })
 
+adminRouter.get('/products/export', async (req, res, next) => {
+  try {
+    const storeId = typeof req.query.storeId === 'string' ? req.query.storeId.trim() : ''
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : ''
+    const categoryId = typeof req.query.categoryId === 'string' ? req.query.categoryId.trim() : ''
+
+    if (storeId) await assertStoreAccess(req.user!, storeId)
+    const allowed = await accessibleStoreIds(req.user!)
+
+    const where: Record<string, unknown> = {}
+    if (allowed) {
+      where.storeId = storeId ? storeId : { in: allowed.length ? allowed : ['__none__'] }
+    } else if (storeId) {
+      where.storeId = storeId
+    }
+
+    if (categoryId) {
+      where.categoryId = categoryId
+    }
+
+    if (q) {
+      where.OR = [
+        { name: { contains: q, mode: 'insensitive' } },
+        { genericName: { contains: q, mode: 'insensitive' } },
+        { sku: { contains: q, mode: 'insensitive' } },
+        { barcode: { contains: q, mode: 'insensitive' } },
+        { brand: { contains: q, mode: 'insensitive' } },
+      ]
+    }
+
+    const products = await prisma.product.findMany({
+      where,
+      include: {
+        store: { select: { code: true } },
+        company: { select: { name: true } },
+        batches: {
+          orderBy: [{ expiry: 'asc' }, { createdAt: 'desc' }],
+          take: 1,
+        },
+      },
+      orderBy: [{ storeId: 'asc' }, { name: 'asc' }],
+      take: 5000,
+    })
+
+    const workbook = new ExcelJS.Workbook()
+    const sheet = workbook.addWorksheet('Medicines')
+    sheet.columns = [
+      { header: 'Medicine Name', key: 'name', width: 32 },
+      { header: 'Generic Name', key: 'genericName', width: 24 },
+      { header: 'Brand', key: 'brand', width: 20 },
+      { header: 'Company', key: 'company', width: 22 },
+      { header: 'Category', key: 'category', width: 20 },
+      { header: 'Strength', key: 'strength', width: 14 },
+      { header: 'Dosage Form', key: 'dosageForm', width: 16 },
+      { header: 'Barcode', key: 'barcode', width: 18 },
+      { header: 'Purchase Price (PKR)', key: 'costPrice', width: 20 },
+      { header: 'Sale Price (PKR)', key: 'price', width: 18 },
+      { header: 'Stock Quantity', key: 'stockQty', width: 15 },
+      { header: 'Expiry Date', key: 'expiryDate', width: 14 },
+      { header: 'Batch Number', key: 'batchNo', width: 16 },
+      { header: 'Store Code', key: 'storeCode', width: 12 },
+      { header: 'SKU', key: 'sku', width: 20 },
+    ]
+
+    for (const p of products) {
+      const batch = p.batches[0]
+      const cost = batch?.unitCost ?? p.costPrice
+      sheet.addRow({
+        name: p.name,
+        genericName: p.genericName ?? '',
+        brand: p.brand ?? '',
+        company: p.company?.name ?? '',
+        category: p.category ?? '',
+        strength: p.strength ?? '',
+        dosageForm: p.unitLabel ?? '',
+        barcode: p.barcode ?? '',
+        costPrice: cost !== null && cost !== undefined ? Number(cost) : '',
+        price: Number(p.price),
+        stockQty: p.stock,
+        expiryDate: batch?.expiry || p.expiry || '',
+        batchNo: batch?.batchNumber || p.batch || '',
+        storeCode: p.store?.code ?? '',
+        sku: p.sku,
+      })
+    }
+
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+    res.setHeader('Content-Disposition', 'attachment; filename="hera-medicines-export.xlsx"')
+    await workbook.xlsx.write(res)
+    res.end()
+  } catch (error) {
+    next(error)
+  }
+})
+
 adminRouter.get('/categories', async (req, res, next) => {
   try {
     const master = await prisma.category.findMany({ orderBy: { name: 'asc' } })
@@ -299,6 +466,7 @@ adminRouter.get('/categories', async (req, res, next) => {
 
 adminRouter.post('/categories', async (req, res, next) => {
   try {
+    assertSuperAdmin(req.user!, 'Only Super Admin can create categories')
     const body = z.object({ name: z.string().trim().min(1).max(80) }).parse(req.body)
     const created = await prisma.category.upsert({
       where: { name: body.name },
@@ -313,6 +481,7 @@ adminRouter.post('/categories', async (req, res, next) => {
 
 adminRouter.patch('/categories/:id', async (req, res, next) => {
   try {
+    assertSuperAdmin(req.user!, 'Only Super Admin can update categories')
     const body = z.object({ name: z.string().trim().min(1).max(80) }).parse(req.body)
     const existing = await prisma.category.findUnique({ where: { id: req.params.id } })
     if (!existing) throw new HttpError(404, 'Category not found')
@@ -332,6 +501,7 @@ adminRouter.patch('/categories/:id', async (req, res, next) => {
 
 adminRouter.delete('/categories/:id', async (req, res, next) => {
   try {
+    assertSuperAdmin(req.user!, 'Only Super Admin can delete categories')
     const existing = await prisma.category.findUnique({ where: { id: req.params.id } })
     if (!existing) throw new HttpError(404, 'Category not found')
     await prisma.product.updateMany({
@@ -360,6 +530,7 @@ adminRouter.get('/companies', async (req, res, next) => {
 
 adminRouter.post('/companies', async (req, res, next) => {
   try {
+    assertSuperAdmin(req.user!, 'Only Super Admin can manage companies')
     const body = z
       .object({
         name: z.string().trim().min(1).max(80),
@@ -379,6 +550,7 @@ adminRouter.post('/companies', async (req, res, next) => {
 
 adminRouter.patch('/companies/:id', async (req, res, next) => {
   try {
+    assertSuperAdmin(req.user!, 'Only Super Admin can manage companies')
     const body = z
       .object({
         name: z.string().trim().min(1).max(80).optional(),
@@ -408,6 +580,7 @@ adminRouter.patch('/companies/:id', async (req, res, next) => {
 
 adminRouter.delete('/companies/:id', async (req, res, next) => {
   try {
+    assertSuperAdmin(req.user!, 'Only Super Admin can manage companies')
     const existing = await prisma.company.findUnique({ where: { id: req.params.id } })
     if (!existing) throw new HttpError(404, 'Company not found')
     await prisma.product.updateMany({
@@ -459,6 +632,11 @@ adminRouter.post('/products', async (req, res, next) => {
     const barcode = await normalizeBarcode(body.barcode)
     await assertBarcodeAvailable({ storeId: body.storeId, barcode })
 
+    if (body.medicineId) {
+      const medicine = await prisma.medicine.findUnique({ where: { id: body.medicineId } })
+      if (!medicine) throw new HttpError(400, 'Medicine identity not found')
+    }
+
     const created = await prisma.product.create({
       data: {
         storeId: body.storeId,
@@ -471,6 +649,7 @@ adminRouter.post('/products', async (req, res, next) => {
         category: categoryName,
         categoryId,
         companyId,
+        medicineId: body.medicineId || null,
         price: dec(body.price),
         unitLabel: body.unitLabel || '1 unit',
         stock: body.stock,
@@ -1667,7 +1846,12 @@ adminRouter.post('/orders/:number/status', async (req, res, next) => {
     // No undocumented admin bypass â€” incomplete OTP/POD must be completed first.
     if (body.status === 'delivered' && order.deliveryType !== 'pickup') {
       assertOtpReadyForDelivery(order)
-      assertProofReadyForDelivery(order.id, order.deliveryProofs.length)
+      const evidence = await countPodEvidence(order.id)
+      assertProofReadyForDelivery(order.id, evidence.total, {
+        photo: evidence.photo,
+        signature: evidence.signature,
+        gpsVerified: evidence.gpsVerified,
+      })
     }
 
     if (
@@ -1772,6 +1956,23 @@ adminRouter.post('/orders/:number/status', async (req, res, next) => {
         detail: `Refund ${body.refundAmount} on ${order.number}`,
         meta: { reason: body.refundReason ?? '' },
       })
+      await notifyCustomer({
+        customerId: order.customerId,
+        type: 'refund',
+        title: 'Refund update',
+        body: `A refund was recorded for ${order.number}. Open the order for details.`,
+        data: { orderNumber: order.number, kind: 'refund', status: 'refunded' },
+      })
+    }
+
+    if (markCodCollected) {
+      await notifyCustomer({
+        customerId: order.customerId,
+        type: 'payment',
+        title: 'Payment recorded',
+        body: `Payment for ${order.number} was recorded.`,
+        data: { orderNumber: order.number, status: 'paid', kind: 'cod_collected' },
+      })
     }
 
     const titles: Record<string, string> = {
@@ -1854,6 +2055,12 @@ adminRouter.post('/orders/:number/assign-rider', async (req, res, next) => {
     })
     if (!rider) {
       throw new HttpError(400, 'Choose an active approved rider for this pharmacy')
+    }
+    if (!rider.isOnline) {
+      throw new HttpError(400, 'Rider is offline and cannot be assigned new deliveries', 'RIDER_OFFLINE')
+    }
+    if (rider.onBreak) {
+      throw new HttpError(400, 'Rider is on break and cannot be assigned new deliveries', 'RIDER_ON_BREAK')
     }
     if (order.riderId === rider.id) {
       throw new HttpError(400, 'This rider is already assigned to the order')
@@ -2147,6 +2354,17 @@ adminRouter.post('/cod/submissions/:id/reconcile', async (req, res, next) => {
       allowedStoreIds: allowed,
     })
 
+    if (body.action === 'reconcile' && result.amountVerified > 0) {
+      await prisma.$transaction((tx) =>
+        postCodReconcileJournal(tx, {
+          storeId: submission.storeId,
+          submissionId: result.id,
+          amount: dec2(result.amountVerified),
+          userId: req.user!.id,
+        }),
+      )
+    }
+
     await writeAudit({
       actorId: req.user!.id,
       storeId: submission.storeId,
@@ -2180,12 +2398,29 @@ adminRouter.get('/orders/:number/delivery-proofs', async (req, res, next) => {
     await assertStoreAccess(req.user!, order.storeId)
     res.json({
       orderNumber: order.number,
+      deliveryVerification: {
+        otpVerified: Boolean(order.deliveryOtpVerifiedAt),
+        otpVerifiedAt: order.deliveryOtpVerifiedAt?.toISOString() ?? null,
+        deliveredAt: order.deliveredAt?.toISOString() ?? null,
+        podLat: order.podLat ?? null,
+        podLng: order.podLng ?? null,
+        podGpsVerified: order.podGpsVerified,
+        podGpsDistanceM: order.podGpsDistanceM ?? null,
+        deliveryFailedAt: order.deliveryFailedAt?.toISOString() ?? null,
+        deliveryFailReason: order.deliveryFailReason || '',
+      },
       proofs: order.deliveryProofs.map((proof) => ({
         id: proof.id,
+        kind: proof.kind,
         riderId: proof.riderId,
         riderName: proof.rider.name,
         mimeType: proof.mimeType,
         byteSize: proof.byteSize,
+        lat: proof.lat,
+        lng: proof.lng,
+        gpsVerified: proof.gpsVerified,
+        gpsDistanceM: proof.gpsDistanceM,
+        note: proof.note,
         createdAt: proof.createdAt.toISOString(),
       })),
     })
@@ -2623,6 +2858,14 @@ adminRouter.delete('/pharmacies/:id', async (req, res, next) => {
       detail: `Archived ${store.code}`,
     })
 
+    await notifyCustomersWithOpenOrders({
+      storeId: store.id,
+      type: 'store',
+      title: 'Pharmacy update',
+      body: `${store.name} is no longer accepting orders. Open Hera if you have an active order with this pharmacy.`,
+      data: { kind: 'store_archived', storeId: store.id, dedupeKey: `store_archived:${store.id}` },
+    })
+
     res.status(204).end()
   } catch (error) {
     next(error)
@@ -2645,6 +2888,26 @@ adminRouter.post('/pharmacies/:id/open', async (req, res, next) => {
         ? { isOpen: true, acceptingOrders: true }
         : { isOpen: false, acceptingOrders: false },
     })
+
+    const store = await prisma.store.findUnique({
+      where: { id: req.params.id },
+      select: { id: true, name: true },
+    })
+    if (store) {
+      await notifyCustomersWithOpenOrders({
+        storeId: store.id,
+        type: 'store',
+        title: isOpen ? 'Pharmacy reopened' : 'Pharmacy paused',
+        body: isOpen
+          ? `${store.name} is accepting orders again.`
+          : `${store.name} paused new orders. Open Hera if you have an active order with this pharmacy.`,
+        data: {
+          kind: isOpen ? 'store_opened' : 'store_paused',
+          storeId: store.id,
+          dedupeKey: `store_open:${store.id}:${isOpen ? '1' : '0'}`,
+        },
+      })
+    }
 
     res.status(204).end()
   } catch (error) {
@@ -2891,6 +3154,28 @@ adminRouter.patch('/pharmacies/:id', async (req, res, next) => {
       },
     })
 
+    const hoursChanged =
+      body.isOpen != null ||
+      body.acceptingOrders != null ||
+      body.status != null ||
+      body.openUntil != null
+    if (hoursChanged) {
+      const paused = updated.isOpen === false || updated.acceptingOrders === false
+      await notifyCustomersWithOpenOrders({
+        storeId: updated.id,
+        type: 'store',
+        title: paused ? 'Pharmacy hours update' : 'Pharmacy update',
+        body: paused
+          ? `${updated.name} is not accepting orders right now. Open Hera if you have an active order.`
+          : `${updated.name} updated its pharmacy hours or availability.`,
+        data: {
+          kind: 'store_update',
+          storeId: updated.id,
+          dedupeKey: `store_update:${updated.id}:${paused ? 'paused' : 'open'}`,
+        },
+      })
+    }
+
     res.status(204).end()
   } catch (error) {
     next(zodFail(error))
@@ -2909,6 +3194,24 @@ adminRouter.get('/customers/:id/activities', async (req, res, next) => {
 
     if (!customer) {
       throw new HttpError(404, 'Customer not found')
+    }
+    if (req.user!.role !== 'ADMIN') {
+      const allowed = await accessibleStoreIds(req.user!)
+      const hasStoreRelation =
+        allowed && allowed.length > 0
+          ? await prisma.user.count({
+              where: {
+                id: customer.id,
+                OR: [
+                  { orders: { some: { storeId: { in: allowed } } } },
+                  { creditAccounts: { some: { storeId: { in: allowed } } } },
+                ],
+              },
+            })
+          : 0
+      if (!hasStoreRelation) {
+        throw new HttpError(403, 'You cannot view customers outside your pharmacy branch')
+      }
     }
 
     const activities = await prisma.auditLog.findMany({
@@ -2956,6 +3259,24 @@ adminRouter.patch('/customers/:id', async (req, res, next) => {
     const existing = await prisma.user.findUnique({ where: { id: req.params.id } })
     if (!existing || existing.role !== 'CUSTOMER') {
       throw new HttpError(404, 'Customer not found')
+    }
+    if (req.user!.role !== 'ADMIN') {
+      const allowed = await accessibleStoreIds(req.user!)
+      const hasStoreRelation =
+        allowed && allowed.length > 0
+          ? await prisma.user.count({
+              where: {
+                id: existing.id,
+                OR: [
+                  { orders: { some: { storeId: { in: allowed } } } },
+                  { creditAccounts: { some: { storeId: { in: allowed } } } },
+                ],
+              },
+            })
+          : 0
+      if (!hasStoreRelation) {
+        throw new HttpError(403, 'You cannot modify customers outside your pharmacy branch')
+      }
     }
 
     const nextEmail = body.email ? body.email.toLowerCase() : existing.email
@@ -3005,26 +3326,47 @@ adminRouter.get('/audit-log', async (req, res, next) => {
     if (req.user!.role !== 'ADMIN') throw new HttpError(403, 'Audit log is owner-only')
     const storeId = String(req.query.storeId ?? '')
     if (storeId) await assertStoreAccess(req.user!, storeId)
-    // Optional filters: ?action=product (matches product.price, product.update ...), ?from=, ?to=, ?limit=
+    // Optional filters: ?action=product (matches product.price, product.update ...), ?q=, ?page=, ?from=, ?to=, ?limit=
     const action = String(req.query.action ?? '').trim()
+    const q = String(req.query.q ?? '').trim()
     const from = req.query.from ? new Date(String(req.query.from)) : undefined
     const to = req.query.to ? new Date(String(req.query.to)) : undefined
     if ((from && Number.isNaN(from.getTime())) || (to && Number.isNaN(to.getTime()))) {
       throw new HttpError(400, 'Date is not valid')
     }
-    const limit = Math.min(Math.max(Number(req.query.limit) || 200, 1), 500)
+    const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 200)
+    const page = Math.max(1, Math.floor(Number(req.query.page) || 1))
     const allowed = await accessibleStoreIds(req.user!)
-    const items = await prisma.auditLog.findMany({
-      where: {
-        ...(storeId ? { storeId } : allowed ? { storeId: { in: allowed } } : {}),
-        ...(action ? { action: { startsWith: action } } : {}),
-        ...(from || to ? { createdAt: { gte: from, lte: to } } : {}),
-      },
-      include: { actor: true, store: true },
-      orderBy: { createdAt: 'desc' },
-      take: limit,
-    })
+    const where = {
+      ...(storeId ? { storeId } : allowed ? { storeId: { in: allowed } } : {}),
+      ...(action ? { action: { startsWith: action } } : {}),
+      ...(q
+        ? {
+            OR: [
+              { action: { contains: q, mode: 'insensitive' as const } },
+              { detail: { contains: q, mode: 'insensitive' as const } },
+              { actor: { name: { contains: q, mode: 'insensitive' as const } } },
+              { store: { name: { contains: q, mode: 'insensitive' as const } } },
+              { store: { code: { contains: q, mode: 'insensitive' as const } } },
+            ],
+          }
+        : {}),
+      ...(from || to ? { createdAt: { gte: from, lte: to } } : {}),
+    }
+    const [total, items] = await Promise.all([
+      prisma.auditLog.count({ where }),
+      prisma.auditLog.findMany({
+        where,
+        include: { actor: true, store: true },
+        orderBy: { createdAt: 'desc' },
+        skip: (page - 1) * limit,
+        take: limit,
+      }),
+    ])
     res.json({
+      total,
+      page,
+      limit,
       items: items.map((item) => ({
         id: item.id,
         action: item.action,
@@ -3163,19 +3505,24 @@ adminRouter.delete('/reminders/:id', async (req, res, next) => {
 })
 
 /* Admin mobile app configuration */
-adminRouter.get('/mobile-config', async (_req, res) => {
-  const setting = await prisma.setting.findUnique({ where: { id: 'default' } })
-  const promos = await prisma.promoCode.findMany({ orderBy: { code: 'asc' } })
-  res.json({
-    config: normalizeMobileConfig(setting?.mobileConfig, setting?.currency),
-    promos: promos.map((promo) => ({
-      id: promo.id,
-      code: promo.code,
-      label: promo.label,
-      discount: money(promo.discount),
-      active: promo.active,
-    })),
-  })
+adminRouter.get('/mobile-config', async (req, res, next) => {
+  try {
+    assertSuperAdmin(req.user!, 'Only Super Admin can view mobile app content')
+    const setting = await prisma.setting.findUnique({ where: { id: 'default' } })
+    const promos = await prisma.promoCode.findMany({ orderBy: { code: 'asc' } })
+    res.json({
+      config: normalizeMobileConfig(setting?.mobileConfig, setting?.currency),
+      promos: promos.map((promo) => ({
+        id: promo.id,
+        code: promo.code,
+        label: promo.label,
+        discount: money(promo.discount),
+        active: promo.active,
+      })),
+    })
+  } catch (error) {
+    next(error)
+  }
 })
 
 adminRouter.put('/mobile-config', async (req, res, next) => {
@@ -3479,6 +3826,7 @@ adminRouter.put('/currency', async (req, res, next) => {
 
 adminRouter.post('/settings', async (req, res, next) => {
   try {
+    assertSuperAdmin(req.user!, 'Only Super Admin can update global settings')
     const patch = z.object({
       storeName: z.string().trim().min(1).max(80).optional(),
       alertEmail: z.boolean().optional(),

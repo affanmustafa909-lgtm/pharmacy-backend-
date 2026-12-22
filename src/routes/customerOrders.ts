@@ -1,3 +1,4 @@
+
 import { Router } from 'express'
 import type { Prisma } from '@prisma/client'
 import { z } from 'zod'
@@ -10,6 +11,7 @@ import {
   checkoutAddressInputSchema,
   deliveryAddressSchema,
   pickupContactSchema,
+  resolveCheckoutCoords,
 } from '../services/deliveryAddress.js'
 import { codPayload } from '../services/cod.js'
 import { getDeliveryOtpPublicStatus } from '../services/deliveryOtp.js'
@@ -30,6 +32,7 @@ import { mapOrderTrackingPayload } from '../services/orderTracking.js'
 import { findNearbyStores } from '../services/nearbyStores.js'
 import { claimPaymentForCheckout, releasePaymentClaim } from '../services/payments.js'
 import { locationFreshness } from '../services/locationFreshness.js'
+import { destinationCoordsFromAddressJson } from '../services/pickupVerify.js'
 
 const itemsSchema = z
   .array(z.object({ productId: z.string().min(1), quantity: z.number().int().positive() }))
@@ -209,8 +212,12 @@ customerOrderRouter.post('/checkout', async (req, res, next) => {
       }
 
       const address = assertDeliveryAddress(
-        deliveryAddressSchema.parse(raw),
+        deliveryAddressSchema.parse({
+          ...raw,
+          ...resolveCheckoutCoords(raw),
+        }),
       )
+
       recipientName = address.recipientName
       recipientPhone = address.phone
       addressLine = address.line
@@ -393,7 +400,17 @@ customerOrderRouter.post('/', async (req, res, next) => {
 customerOrderRouter.get('/mine', async (req, res) => {
   const orders = await prisma.order.findMany({
     where: { customerId: req.user!.id },
-    include: { items: true, charges: true, store: true, paymentTransaction: true },
+    include: {
+      items: {
+        include: {
+          product: { select: { imageUrl: true } },
+          productReview: true,
+        },
+      },
+      charges: true,
+      store: true,
+      paymentTransaction: true,
+    },
     orderBy: { createdAt: 'desc' },
     take: 40,
   })
@@ -411,12 +428,27 @@ customerOrderRouter.get('/mine', async (req, res) => {
       createdAt: order.createdAt.toISOString(),
       itemCount: order.items.reduce((sum, item) => sum + item.quantity, 0),
       items: order.items.map((item) => ({
+        id: item.id,
         productId: item.productId,
         name: item.name,
         sku: item.sku,
+        imageUrl: item.product?.imageUrl ?? item.productReview?.productImageUrl ?? '',
         unitPrice: money(item.unitPrice),
         quantity: item.quantity,
         lineTotal: money(item.lineTotal),
+        productReview: item.productReview
+          ? {
+              id: item.productReview.id,
+              rating: item.productReview.rating,
+              comment: item.productReview.comment,
+              photos: Array.isArray(item.productReview.photos) ? item.productReview.photos : [],
+              status: item.productReview.status,
+              moderationNotes: item.productReview.moderationNotes,
+              canEdit: item.productReview.status !== 'approved',
+              createdAt: item.productReview.createdAt.toISOString(),
+              updatedAt: item.productReview.updatedAt.toISOString(),
+            }
+          : null,
       })),
     })),
   })
@@ -489,7 +521,6 @@ customerOrderRouter.post('/buy-again', async (req, res, next) => {
       .object({
         orderNumber: z.string().min(1),
         storeId: z.string().optional(),
-        /** Optional SKU for individual product buy-again from an order. */
         sku: z.string().trim().min(1).optional(),
       })
       .parse(req.body)
@@ -567,7 +598,6 @@ customerOrderRouter.get('/:number/tracking', async (req, res, next) => {
         detail: row.detail || '',
         at: row.createdAt.toISOString(),
       })),
-      // Keep customer tracking in sync with rider Accept → Pickup → OTP → POD → COD.
       cod: codPayload(order),
       deliveryVerification: {
         ...getDeliveryOtpPublicStatus(order),
@@ -597,6 +627,14 @@ customerOrderRouter.get('/:number/tracking', async (req, res, next) => {
         latitude: order.store.mapLat,
         longitude: order.store.mapLng,
       },
+      destination: (() => {
+        const coords = destinationCoordsFromAddressJson(order.addressJson)
+        return {
+          latitude: coords.latitude,
+          longitude: coords.longitude,
+          available: coords.latitude != null && coords.longitude != null,
+        }
+      })(),
     })
   } catch (error) {
     next(error)
@@ -614,7 +652,6 @@ customerOrderRouter.post('/:number/messages', async (req, res, next) => {
     if (!order.riderId) {
       throw new HttpError(409, 'A rider is not assigned to this order yet')
     }
-    // Keep chat open through pickup / en-route; only close after delivery or cancel.
     if (['delivered', 'cancelled'].includes(order.status)) {
       throw new HttpError(409, 'Chat is closed for completed or cancelled orders')
     }
@@ -707,7 +744,12 @@ customerOrderRouter.get('/:number', async (req, res, next) => {
     const order = await prisma.order.findFirst({
       where: { number: req.params.number, customerId: req.user!.id },
       include: {
-        items: true,
+        items: {
+          include: {
+            product: { select: { imageUrl: true } },
+            productReview: true,
+          },
+        },
         charges: true,
         store: true,
         rider: true,

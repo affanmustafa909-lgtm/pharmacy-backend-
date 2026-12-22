@@ -8,6 +8,8 @@ import { prisma } from '../lib/prisma.js'
 
 process.env.DELIVERY_OTP_REQUIRED = '0'
 process.env.DELIVERY_PROOF_REQUIRED = '0'
+process.env.DELIVERY_SIGNATURE_REQUIRED = '0'
+process.env.DELIVERY_GPS_REQUIRED = '0'
 process.env.ENFORCE_OUT_OF_CITY = '0'
 
 const app = createApp()

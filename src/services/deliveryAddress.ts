@@ -90,6 +90,26 @@ export function assertDeliveryAddress(input: DeliveryAddressInput) {
   return { ...parsed, phone: normalizePakistanPhone(parsed.phone)!, state: normalizePakistanRegion(parsed.state)!, country: 'Pakistan', line }
 }
 
+/**
+ * Resolve checkout address coords from either lat/lng or latitude/longitude.
+ * Returns nulls when missing/invalid — never invents coordinates.
+ */
+export function resolveCheckoutCoords(raw: Record<string, unknown>) {
+  const latRaw = raw.lat ?? raw.latitude
+  const lngRaw = raw.lng ?? raw.longitude
+  const lat = typeof latRaw === 'number' && Number.isFinite(latRaw) ? latRaw : null
+  const lng = typeof lngRaw === 'number' && Number.isFinite(lngRaw) ? lngRaw : null
+
+  if (lat == null || lng == null) {
+    return { lat: null as number | null, lng: null as number | null }
+  }
+
+  if (lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+    return { lat: null, lng: null }
+  }
+
+  return { lat, lng }
+}
 /* Match city/area against explicitly configured store delivery zones. */
 export function storeCoversArea(
   deliveryArea: string | null | undefined,
