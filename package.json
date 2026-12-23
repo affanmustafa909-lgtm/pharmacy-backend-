@@ -17,6 +17,7 @@
     "test:pickup-verify": "tsx --test src/services/pickupVerify.test.ts src/routes/rider.pickup.verify.integration.test.ts",
     "db:push": "prisma db push",
     "db:seed": "tsx prisma/seed.ts",
+    "build": "tsc",
     "db:setup": "prisma db push && tsx prisma/seed.ts"
   },
   "prisma": {
