@@ -314,6 +314,14 @@ model FamilyMember {
   dateOfBirth  DateTime?
   gender       String    @default("")
   isSelf       Boolean   @default(false)
+  bloodGroup String @default("")
+  phone String @default("")
+  heightCm Float?
+  weightKg Float?
+  conditions String @default("")
+  emergencyName String @default("")
+  emergencyPhone String @default("")
+  notes String @default("")
   isActive     Boolean   @default(true)
   createdAt    DateTime  @default(now())
   updatedAt    DateTime  @updatedAt
@@ -844,6 +852,14 @@ model CustomerMedication {
   remainingQuantity Float              @default(0)
   dailyUsage        Float              @default(1)
   quantityUnit      String             @default("tablets")
+  dosage String @default("")
+  instructions String @default("")
+  purpose String @default("")
+  expiryDate DateTime?
+  startDate DateTime?
+  endDate DateTime?
+  prescriber String @default("")
+  notes String @default("")
   lowStockThreshold Float              @default(3)
   lastTakenAt       DateTime?
   createdAt         DateTime           @default(now())
@@ -2115,4 +2131,19 @@ model SubscriptionRefillRequest {
 
   @@index([customerId, status, createdAt])
   @@index([subscriptionId, createdAt])
+}
+
+model StoreSubscription {
+  id        String   @id @default(cuid())
+  storeId   String
+  plan      String
+  price     Int      @default(0)
+  startDate DateTime
+  endDate   DateTime
+  paid      Boolean  @default(false)
+  maxStaff  Int      @default(2)
+  notes     String   @default("")
+  createdAt DateTime @default(now())
+
+  @@index([storeId])
 }

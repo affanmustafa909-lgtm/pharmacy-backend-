@@ -1,3 +1,7 @@
+import { adminErpRouter } from './routes/adminErp.js'
+import { adminMedSubsRouter } from './routes/adminMedSubs.js'
+import { adminCabinetRouter } from './routes/adminCabinet.js'
+import { adminFamilyRouter } from './routes/adminFamily.js'
 import cors from 'cors'
 import express from 'express'
 import helmet from 'helmet'
@@ -99,6 +103,10 @@ export function createApp() {
   app.use('/medicine-reports', medicineReportsCustomerRouter)
   app.use('/scanner-assistance', scannerAssistanceCustomerRouter)
   app.use('/safety', customerSafetyRouter)
+  app.use('/admin/family', adminFamilyRouter)
+  app.use('/admin/erp-subscriptions', adminErpRouter)
+  app.use('/admin/medicine-subscriptions', adminMedSubsRouter)
+  app.use('/admin/cabinet', adminCabinetRouter)
   app.use('/family', familyRouter)
   app.use('/admin/pending-medicines', pendingMedicinesRouter)
   app.use('/admin/medicine-reports', medicineReportsAdminRouter)

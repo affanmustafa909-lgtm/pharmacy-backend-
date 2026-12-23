@@ -224,6 +224,24 @@ customerSafetyRouter.delete('/allergies/:id', async (req, res, next) => {
     next(error)
   }
 })
+const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/)
+  .refine((v) => !Number.isNaN(Date.parse(v)), 'Invalid date').nullable().optional()
+const medDetails = z.object({
+  dosage: z.string().trim().max(60).optional(),
+  instructions: z.string().trim().max(200).optional(),
+  purpose: z.string().trim().max(120).optional(),
+  expiryDate: day,
+  startDate: day,
+  endDate: day,
+  prescriber: z.string().trim().max(100).optional(),
+  notes: z.string().trim().max(500).optional(),
+})
+function detailData(input: unknown) {
+  const { expiryDate, startDate, endDate, ...rest } = medDetails.parse(input)
+  const date = (v: string | null | undefined) => (v === undefined ? undefined : v ? new Date(v) : null)
+  return { ...rest, expiryDate: date(expiryDate), startDate: date(startDate), endDate: date(endDate) }
+}
+
 // PERSONAL MEDICINE CABINET
 customerSafetyRouter.get('/medications', async (req, res, next) => {
   try {
@@ -311,6 +329,7 @@ customerSafetyRouter.post('/medications', async (req, res, next) => {
         dailyUsage: body.dailyUsage,
         quantityUnit: body.quantityUnit,
         lowStockThreshold: body.lowStockThreshold,
+        ...detailData(req.body),
       },
     })
 
@@ -335,6 +354,24 @@ customerSafetyRouter.post('/medications', async (req, res, next) => {
         lowStock: item.remainingQuantity <= item.lowStockThreshold,
       },
     })
+  } catch (error) {
+    next(error instanceof z.ZodError
+      ? new HttpError(400, error.issues[0]?.message || 'Check medication')
+      : error)
+  }
+})
+
+// EDIT DETAILS
+customerSafetyRouter.patch('/medications/:id', async (req, res, next) => {
+  try {
+    const familyMemberId = typeof req.body?.familyMemberId === 'string' ? req.body.familyMemberId : undefined
+    const access = await resolveSafetyAccess(req.user!.id, familyMemberId, 'manageMedications')
+    const existing = await prisma.customerMedication.findFirst({
+      where: { id: String(req.params.id), customerId: access.ownerId, familyMemberId: access.familyMemberId, active: true },
+    })
+    if (!existing) throw new HttpError(404, 'Medication not found')
+    const item = await prisma.customerMedication.update({ where: { id: existing.id }, data: detailData(req.body) })
+    res.json({ item })
   } catch (error) {
     next(error instanceof z.ZodError
       ? new HttpError(400, error.issues[0]?.message || 'Check medication')

@@ -3,6 +3,7 @@ import { z } from 'zod'
 import { HttpError } from '../lib/http.js'
 import { prisma } from '../lib/prisma.js'
 import { requireAuth, requireRole } from '../middleware/auth.js'
+import { sendEmail } from '../services/email.js'
 import { notifyCustomer } from '../services/notifications.js'
 import { writeAudit } from '../services/permissions.js'
 
@@ -16,6 +17,20 @@ const profileFields = {
   ]).default('other'),
   dateOfBirth: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
   gender: z.string().trim().max(30).default(''),
+}
+
+// Ek email par 24 ghante mein ek hi invite (spam se bachao)
+const invitedAt = new Map<string, number>()
+
+const detailFields = {
+  bloodGroup: z.enum(['', 'A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-']).optional(),
+  phone: z.string().trim().max(20).optional(),
+  heightCm: z.number().min(20).max(260).nullable().optional(),
+  weightKg: z.number().min(1).max(400).nullable().optional(),
+  conditions: z.string().trim().max(500).optional(),
+  emergencyName: z.string().trim().max(100).optional(),
+  emergencyPhone: z.string().trim().max(20).optional(),
+  notes: z.string().trim().max(1000).optional(),
 }
 
 async function getOwnedMember(ownerId: string, memberId: string) {
@@ -54,6 +69,7 @@ familyRouter.get('/', async (req, res, next) => {
 familyRouter.post('/', async (req, res, next) => {
   try {
     const body = z.object(profileFields).parse(req.body)
+    const details = z.object(detailFields).parse(req.body)
 
     if (body.relationship === 'self') {
       throw new HttpError(400, 'Self profile already exists')
@@ -71,6 +87,7 @@ familyRouter.post('/', async (req, res, next) => {
         relationship: body.relationship,
         dateOfBirth: body.dateOfBirth ? new Date(`${body.dateOfBirth}T00:00:00.000Z`) : null,
         gender: body.gender,
+        ...details,
       },
     })
 
@@ -92,17 +109,20 @@ familyRouter.post('/', async (req, res, next) => {
 // UPDATE PROFILE
 familyRouter.patch('/:id', async (req, res, next) => {
   try {
+    const details = z.object(detailFields).parse(req.body)
     const body = z.object({
       displayName: profileFields.displayName.optional(),
       relationship: profileFields.relationship.optional(),
       dateOfBirth: profileFields.dateOfBirth,
       gender: profileFields.gender.optional(),
-    }).refine((value) => Object.keys(value).length > 0, {
-      message: 'Provide at least one field to update',
     }).parse(req.body)
 
     const existing = await getOwnedMember(req.user!.id, String(req.params.id))
-    if (existing.isSelf) throw new HttpError(400, 'Use account settings to update your own profile')
+    if (req.body?.relationship === undefined) body.relationship = undefined
+    if (req.body?.gender === undefined) body.gender = undefined
+    const basic = ['displayName', 'relationship', 'dateOfBirth', 'gender'].some((k) => req.body?.[k] !== undefined)
+    if (!basic && Object.keys(details).length === 0) throw new HttpError(400, 'Provide at least one field to update')
+    if (existing.isSelf && basic) throw new HttpError(400, 'Use account settings to update your own profile')
 
     const item = await prisma.familyMember.update({
       where: { id: existing.id },
@@ -113,6 +133,7 @@ familyRouter.patch('/:id', async (req, res, next) => {
           ? { dateOfBirth: body.dateOfBirth ? new Date(`${body.dateOfBirth}T00:00:00.000Z`) : null }
           : {}),
         ...(body.gender !== undefined ? { gender: body.gender } : {}),
+        ...details,
       },
     })
 
@@ -241,6 +262,7 @@ familyRouter.get('/caregiver-access/:ownerId/members', async (req, res, next) =>
     next(error)
   }
 })
+
 // CAREGIVER: REQUEST ACCESS TO ANOTHER CUSTOMER ACCOUNT
 familyRouter.post('/caregivers/request', async (req, res, next) => {
   try {
@@ -253,7 +275,22 @@ familyRouter.post('/caregivers/request', async (req, res, next) => {
       select: { id: true, name: true, role: true },
     })
 
-    if (!owner || owner.role !== 'CUSTOMER') {
+    if (!owner) {
+      const email = body.ownerEmail.toLowerCase()
+      const link = process.env.APP_DOWNLOAD_URL
+      if (!link) throw new HttpError(404, 'Customer account not found')
+
+      if (Date.now() - (invitedAt.get(email) ?? 0) < 24 * 60 * 60 * 1000) {
+        throw new HttpError(429, 'Invite already sent to this email. Try again tomorrow.')
+      }
+      invitedAt.set(email, Date.now())
+
+      sendEmail(email, 'You are invited to Hera',
+        `Someone wants to connect with you on Hera family healthcare.\n\nDownload the app: ${link}\n\nSign up with this email address (${email}), then ask them to send the request again.`)
+
+      throw new HttpError(404, 'No Hera account yet. We are emailing them a download link. Send the request again after they sign up.')
+    }
+    if (owner.role !== 'CUSTOMER') {
       throw new HttpError(404, 'Customer account not found')
     }
     if (owner.id === req.user!.id) {
@@ -313,6 +350,15 @@ familyRouter.post('/caregivers/request', async (req, res, next) => {
       body: 'Someone requested caregiver access to your family health account. Review the request in Family Healthcare.',
       data: { kind: 'caregiver_request', accessId: item.id },
     })
+
+    sendEmail(
+      body.ownerEmail.toLowerCase(),
+      'Hera: Caregiver access request',
+      'Someone requested caregiver access to your family health account. Open the Hera app and go to Family Healthcare to review it.'
+        + (process.env.APP_DOWNLOAD_URL
+          ? `\n\nApp not installed on this phone? Download it: ${process.env.APP_DOWNLOAD_URL}`
+          : ''),
+    )
 
     res.status(201).json({ item, ownerName: owner.name })
   } catch (error) {
@@ -388,6 +434,11 @@ familyRouter.patch('/caregivers/:id', async (req, res, next) => {
       body: caregiverCopy.body,
       data: { kind: 'caregiver_access', accessId: item.id, status: body.status },
     })
+
+    // Permission badalne par dobara email na jaye
+    if (existing.status !== body.status) {
+      sendEmail(item.caregiver.email, caregiverCopy.title, caregiverCopy.body)
+    }
 
     res.json({ item })
   } catch (error) {
