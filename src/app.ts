@@ -79,6 +79,18 @@ export function createApp() {
     res.status(403).json({ message: 'Review photos require an authorized review photo route' })
   })
   app.use('/uploads', express.static(path.resolve('uploads'), { index: false, dotfiles: 'deny' }))
+
+  // Root route
+  app.get('/', (_req, res) => {
+    res.status(200).json({
+      success: true,
+      message: 'Pharmacy Backend API is running successfully',
+      environment: env.isProd ? 'production' : 'development',
+      health: '/health',
+    })
+  })
+  
+  // Health check
   app.get('/health', (_req, res) => {
     res.json({ ok: true })
   })
