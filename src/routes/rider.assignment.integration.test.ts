@@ -14,6 +14,8 @@ let server: http.Server
 let baseUrl = ''
 
 let cityStoreId = ''
+let alexUser: { id: string; email: string; name: string }
+let createdRiderId = ''
 let alexRiderId = ''
 let customer: { id: string; email: string; name: string }
 let addressId = ''
@@ -62,68 +64,33 @@ async function api(
 }
 
 before(async () => {
-  const city = await prisma.store.findFirst({ where: { code: 'CTY', status: 'active' } })
-  assert.ok(city, 'City Pharmacy seed store required')
+  const city = await prisma.store.create({
+    data: { code: `AS${suffix}`, name: 'Assignment Test Pharmacy', address: 'Test address',
+      city: 'Karachi', country: 'PK', openUntil: '23:59', mapLat: 24.8138, mapLng: 67.0225 },
+  })
   cityStoreId = city.id
-
-  const alex = await prisma.rider.findFirst({
-    where: {
-      storeId: cityStoreId,
-      active: true,
-      approvalStatus: 'approved',
-      user: { email: 'alex.rider@hera.care' },
-    },
+  alexUser = await prisma.user.create({
+    data: { email: `assign.rider.${suffix}@example.com`, name: 'Assignment Rider',
+      role: 'RIDER', storeId: cityStoreId, passwordHash: await hashPassword('AssignRider!234') },
   })
-  assert.ok(alex, 'Alex Rider seed required for City Pharmacy')
+  createdUserIds.push(alexUser.id)
+  const alex = await prisma.rider.create({
+    data: { userId: alexUser.id, storeId: cityStoreId, name: alexUser.name, phone: '+15550008888',
+      vehicle: 'Bike', active: true, approvalStatus: 'approved', isPrimary: true, isOnline: true, onBreak: false },
+  })
   alexRiderId = alex.id
-
-  // Ensure Alex remains selectable for assignment (online, not on break, primary).
-  if (!alex.isPrimary) {
-    await prisma.rider.updateMany({
-      where: { storeId: cityStoreId, isPrimary: true },
-      data: { isPrimary: false },
-    })
-  }
-  await prisma.rider.update({
-    where: { id: alex.id },
-    data: { isPrimary: true, isOnline: true, onBreak: false },
-  })
+  createdRiderId = alex.id
 
   const assigned = await findAssignedRiderForStore(cityStoreId)
   assert.equal(assigned?.id, alexRiderId)
 
-  // Offline riders must not receive new auto-assignments.
-  // Temporarily take other available riders offline so fallback cannot pick them.
-  const otherAvailable = await prisma.rider.findMany({
-    where: {
-      storeId: cityStoreId,
-      id: { not: alex.id },
-      active: true,
-      approvalStatus: 'approved',
-      isOnline: true,
-      onBreak: false,
-    },
-    select: { id: true },
-  })
-  const otherAvailableIds = otherAvailable.map((item) => item.id)
-  if (otherAvailableIds.length) {
-    await prisma.rider.updateMany({
-      where: { id: { in: otherAvailableIds } },
-      data: { isOnline: false },
-    })
-  }
+  // An offline rider must not be selected, even when a network fallback exists.
   await prisma.rider.update({ where: { id: alex.id }, data: { isOnline: false } })
-  assert.equal(await findAssignedRiderForStore(cityStoreId), null)
+  assert.notEqual((await findAssignedRiderForStore(cityStoreId))?.id, alex.id)
   await prisma.rider.update({
     where: { id: alex.id },
     data: { isOnline: true, onBreak: false },
   })
-  if (otherAvailableIds.length) {
-    await prisma.rider.updateMany({
-      where: { id: { in: otherAvailableIds } },
-      data: { isOnline: true },
-    })
-  }
 
   customer = await prisma.user.create({
     data: {
@@ -132,6 +99,7 @@ before(async () => {
       role: 'CUSTOMER',
       passwordHash: await hashPassword('AssignCust!234'),
       phone: '+15550009999',
+      emailVerifiedAt: new Date(),
     },
   })
   createdUserIds.push(customer.id)
@@ -203,10 +171,12 @@ after(async () => {
     await prisma.inventoryBatch.deleteMany({ where: { productId: { in: createdProductIds } } })
     await prisma.product.deleteMany({ where: { id: { in: createdProductIds } } })
   }
+  if (createdRiderId) await prisma.rider.delete({ where: { id: createdRiderId } })
   if (createdUserIds.length) {
     await prisma.customerNotification.deleteMany({ where: { customerId: { in: createdUserIds } } })
     await prisma.user.deleteMany({ where: { id: { in: createdUserIds } } })
   }
+  if (cityStoreId) await prisma.store.delete({ where: { id: cityStoreId } })
 })
 
 test('POST /orders express assigns City Pharmacy order to Alex', async () => {
@@ -234,8 +204,6 @@ test('POST /orders express assigns City Pharmacy order to Alex', async () => {
   assert.equal(order.storeId, cityStoreId)
   assert.equal(order.status, 'placed')
 
-  const alexUser = await prisma.user.findUnique({ where: { email: 'alex.rider@hera.care' } })
-  assert.ok(alexUser)
   const list = await api('GET', '/rider/orders', {
     token: tokenFor(alexUser, 'RIDER', cityStoreId),
   })
@@ -266,8 +234,6 @@ test('POST /orders pickup is not assigned to any rider', async () => {
   assert.equal(order.riderId, null)
   assert.equal(order.deliveryType, 'pickup')
 
-  const alexUser = await prisma.user.findUnique({ where: { email: 'alex.rider@hera.care' } })
-  assert.ok(alexUser)
   const list = await api('GET', '/rider/orders', {
     token: tokenFor(alexUser, 'RIDER', cityStoreId),
   })

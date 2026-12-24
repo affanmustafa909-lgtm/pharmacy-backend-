@@ -4,7 +4,11 @@ import { HttpError } from '../lib/http.js'
 import { prisma } from '../lib/prisma.js'
 import { requireAuth, requireRole } from '../middleware/auth.js'
 import { assertStoreAccess } from '../services/permissions.js'
-import { createDutySchedule } from '../services/riderDutyShifts.js'
+import {
+  createDutySchedule,
+  getRiderDailyHours,
+  updateDutySchedule,
+} from '../services/riderDutyShifts.js'
 import { destinationCoordsFromAddressJson } from '../services/pickupVerify.js'
 
 export const adminRiderDutyRouter = Router()
@@ -84,27 +88,65 @@ adminRiderDutyRouter.patch('/schedules/:id', async (req, res, next) => {
         startsAt: z.string().datetime().optional(),
         endsAt: z.string().datetime().optional(),
         notes: z.string().trim().max(240).optional(),
+        riderId: z.string().trim().min(1).optional(),
         status: z.enum(['scheduled', 'cancelled']).optional(),
       })
       .parse(req.body ?? {})
     const existing = await prisma.riderDutySchedule.findUnique({ where: { id: req.params.id } })
     if (!existing) throw new HttpError(404, 'Schedule not found')
     await assertStoreAccess(req.user!, existing.storeId)
-    const startsAt = body.startsAt ? new Date(body.startsAt) : existing.startsAt
-    const endsAt = body.endsAt ? new Date(body.endsAt) : existing.endsAt
-    if (endsAt.getTime() <= startsAt.getTime()) throw new HttpError(400, 'Schedule end must be after start')
-    const updated = await prisma.riderDutySchedule.update({
-      where: { id: existing.id },
-      data: {
-        startsAt,
-        endsAt,
-        ...(body.notes != null ? { notes: body.notes } : {}),
-        ...(body.status ? { status: body.status } : {}),
-      },
+    const updated = await updateDutySchedule({
+      scheduleId: existing.id,
+      storeId: existing.storeId,
+      startsAt: body.startsAt ? new Date(body.startsAt) : undefined,
+      endsAt: body.endsAt ? new Date(body.endsAt) : undefined,
+      notes: body.notes,
+      riderId: body.riderId,
+      status: body.status,
     })
     res.json({ schedule: updated })
   } catch (error) {
     next(error instanceof z.ZodError ? new HttpError(400, 'Invalid schedule update') : error)
+  }
+})
+
+/** Store-scoped daily working-hours rollup (Asia/Karachi). */
+adminRiderDutyRouter.get('/hours', async (req, res, next) => {
+  try {
+    const storeId = String(req.query.storeId || '')
+    const riderId = String(req.query.riderId || '')
+    if (!storeId || !riderId) throw new HttpError(400, 'storeId and riderId are required')
+    await assertStoreAccess(req.user!, storeId)
+
+    const rider = await prisma.rider.findFirst({
+      where: { id: riderId, storeId },
+      select: { id: true, name: true },
+    })
+    if (!rider) throw new HttpError(404, 'Rider not found for this pharmacy')
+
+    const date = req.query.date ? String(req.query.date) : undefined
+    const from = req.query.from ? String(req.query.from) : undefined
+    const to = req.query.to ? String(req.query.to) : undefined
+    for (const [label, value] of [
+      ['date', date],
+      ['from', from],
+      ['to', to],
+    ] as const) {
+      if (value && !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+        throw new HttpError(400, `${label} must be YYYY-MM-DD`)
+      }
+    }
+
+    const hours = await getRiderDailyHours({
+      riderId: rider.id,
+      storeId,
+      date,
+      from,
+      to,
+    })
+    res.json({ rider, ...hours })
+  } catch (error) {
+    next(error)
   }
 })
 

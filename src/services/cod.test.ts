@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { amountsMatch, isCodPaymentLabel } from './cod.js'
+import { amountsMatch, isCodPaymentLabel, verifyOrderPaymentForDelivery } from './cod.js'
+
+test('delivery distinguishes verified digital payments from pending or missing payments', () => {
+  const order = { paymentLabel: 'Visa', paymentStatus: 'paid', paymentTransactionId: 'test' }
+  assert.deepEqual(verifyOrderPaymentForDelivery({ ...order, paymentTransaction: { status: 'succeeded' } }), { mode: 'online_paid' })
+  assert.throws(() => verifyOrderPaymentForDelivery({ ...order, paymentTransaction: { status: 'pending' } }))
+  assert.throws(() => verifyOrderPaymentForDelivery(order))
+  assert.throws(() => verifyOrderPaymentForDelivery({ ...order, paymentTransaction: { status: 'succeeded' } }, 100))
+  assert.deepEqual(verifyOrderPaymentForDelivery({ paymentLabel: 'COD', paymentStatus: 'pending' }), { mode: 'cod' })
+})
 
 test('isCodPaymentLabel detects approved labels only', () => {
   assert.equal(isCodPaymentLabel('Cash on delivery'), true)

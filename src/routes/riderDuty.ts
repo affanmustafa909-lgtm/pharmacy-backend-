@@ -5,9 +5,11 @@ import { requireAuth, requireRole } from '../middleware/auth.js'
 import { prisma } from '../lib/prisma.js'
 import { destinationCoordsFromAddressJson } from '../services/pickupVerify.js'
 import { optimizeDeliveryRoute } from '../services/routeOptimize.js'
+import { planMarketplaceRoute } from '../services/marketplaceRoute.js'
 import {
   endDutyBreak,
   endDutyShift,
+  getRiderDailyHours,
   getRiderDutyStatus,
   listRiderDutyHistory,
   startDutyBreak,
@@ -36,6 +38,35 @@ riderDutyRouter.get('/shift/history', async (req, res, next) => {
     const rider = await resolveRider(req)
     const take = Number(req.query.take || 30)
     res.json({ shifts: await listRiderDutyHistory(rider.id, take) })
+  } catch (error) {
+    next(error)
+  }
+})
+
+/** Daily working-hours rollup (Asia/Karachi) for the authenticated rider only. */
+riderDutyRouter.get('/shift/hours', async (req, res, next) => {
+  try {
+    const rider = await resolveRider(req)
+    const date = req.query.date ? String(req.query.date) : undefined
+    const from = req.query.from ? String(req.query.from) : undefined
+    const to = req.query.to ? String(req.query.to) : undefined
+    if (date && !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      throw new HttpError(400, 'date must be YYYY-MM-DD')
+    }
+    if (from && !/^\d{4}-\d{2}-\d{2}$/.test(from)) {
+      throw new HttpError(400, 'from must be YYYY-MM-DD')
+    }
+    if (to && !/^\d{4}-\d{2}-\d{2}$/.test(to)) {
+      throw new HttpError(400, 'to must be YYYY-MM-DD')
+    }
+    res.json(
+      await getRiderDailyHours({
+        riderId: rider.id,
+        date,
+        from,
+        to,
+      }),
+    )
   } catch (error) {
     next(error)
   }
@@ -105,7 +136,7 @@ riderDutyRouter.post('/route/optimize', async (req, res, next) => {
         deliveryType: { not: 'pickup' },
         ...(body.orderNumbers?.length ? { number: { in: body.orderNumbers } } : {}),
       },
-      include: { store: { select: { id: true, name: true, mapLat: true, mapLng: true } } },
+      include: { store: { select: { id: true, name: true, address: true, mapLat: true, mapLng: true } } },
     })
     if (!orders.length) throw new HttpError(400, 'No active delivery stops to optimize')
 
@@ -137,11 +168,23 @@ riderDutyRouter.post('/route/optimize', async (req, res, next) => {
       origin: { id: 'origin', lat: originLat, lng: originLng, label: 'Start' },
       stops,
     })
+    const marketplacePlan = planMarketplaceRoute({ lat: originLat, lng: originLng }, orders.map((order) => {
+      const dest = destinationCoordsFromAddressJson(order.addressJson)
+      return {
+        orderNumber: order.number, deliveryGroupId: order.checkoutGroupId, storeId: order.store.id, storeName: order.store.name,
+        storeAddress: order.store.address,
+        storePoint: order.store.mapLat == null || order.store.mapLng == null
+          ? null : { lat: order.store.mapLat, lng: order.store.mapLng },
+        destination: { lat: dest.latitude!, lng: dest.longitude! }, address: order.addressLine,
+        needsPickup: order.status === 'preparing',
+      }
+    }))
 
     const byNumber = new Map(orders.map((o) => [o.number, o]))
     res.json({
       route: {
         ...route,
+        marketplacePlan,
         stops: route.orderedStopIds.map((number, index) => {
           const order = byNumber.get(number)!
           const dest = destinationCoordsFromAddressJson(order.addressJson)

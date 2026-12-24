@@ -15,6 +15,7 @@ let storeId = ''
 let riderA: { id: string; userId: string; email: string }
 let riderB: { id: string; userId: string; email: string }
 let orderNumber = ''
+let customerId = ''
 
 function tokenFor(user: { id: string; email: string; name: string }) {
   return signToken({
@@ -45,6 +46,7 @@ async function api(
 }
 
 before(async () => {
+  assert.equal(process.env.HERA_DISPOSABLE_TEST_DB, 'confirmed')
   const store = await prisma.store.findFirst({ where: { status: 'active' }, orderBy: { createdAt: 'asc' } })
   assert.ok(store, 'Need an active store')
   storeId = store.id
@@ -94,8 +96,10 @@ before(async () => {
   riderA = { id: a.id, userId: userA.id, email: userA.email }
   riderB = { id: b.id, userId: userB.id, email: userB.email }
 
-  const customer = await prisma.user.findFirst({ where: { role: 'CUSTOMER' } })
-  assert.ok(customer)
+  const customer = await prisma.user.create({ data: {
+    email: `rider.ops.customer.${suffix}@example.com`, name: 'Ops Test Customer', role: 'CUSTOMER', passwordHash,
+  } })
+  customerId = customer.id
   orderNumber = `RX-OPS-${suffix}`
   await prisma.order.create({
     data: {
@@ -129,10 +133,13 @@ before(async () => {
 })
 
 after(async () => {
+  if (!server) return
   await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())))
   await prisma.order.deleteMany({ where: { number: orderNumber } }).catch(() => undefined)
+  await prisma.riderDutyShift.deleteMany({ where: { riderId: { in: [riderA.id, riderB.id] } } }).catch(() => undefined)
   await prisma.rider.deleteMany({ where: { id: { in: [riderA.id, riderB.id] } } }).catch(() => undefined)
   await prisma.user.deleteMany({ where: { id: { in: [riderA.userId, riderB.userId] } } }).catch(() => undefined)
+  if (customerId) await prisma.user.delete({ where: { id: customerId } })
 })
 
 test('rider dashboard and earnings use own delivered orders only', async () => {
@@ -161,11 +168,24 @@ test('rider B cannot read rider A order history ownership via dashboard isolatio
 
 test('availability toggle persists', async () => {
   const tokenA = tokenFor({ id: riderA.userId, email: riderA.email, name: 'Ops Rider A' })
+  const withoutShift = await api('PATCH', '/rider/availability', { token: tokenA, body: { online: true } })
+  assert.equal(withoutShift.status, 400)
+  assert.match(String(withoutShift.body?.message || ''), /duty shift/i)
+
+  const started = await api('POST', '/rider/shift/start', { token: tokenA, body: {} })
+  assert.equal(started.status, 201, started.body?.message || 'shift start failed')
+
   const on = await api('PATCH', '/rider/availability', { token: tokenA, body: { online: true } })
   assert.equal(on.status, 200)
   assert.equal(on.body.online, true)
-  const me = await api('GET', '/rider/me', { token: tokenA })
+  let me = await api('GET', '/rider/me', { token: tokenA })
   assert.equal(me.body.rider.isOnline, true)
+
+  const off = await api('PATCH', '/rider/availability', { token: tokenA, body: { online: false } })
+  assert.equal(off.status, 200)
+  assert.equal(off.body.online, false)
+  me = await api('GET', '/rider/me', { token: tokenA })
+  assert.equal(me.body.rider.isOnline, false)
 })
 
 test('profile update persists permitted fields', async () => {

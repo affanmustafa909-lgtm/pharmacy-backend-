@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { deleteTestParcelHistory } from '../testSupport/parcelCleanup.js'
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import test, { after, before } from 'node:test'
@@ -8,6 +9,8 @@ import { prisma } from '../lib/prisma.js'
 
 process.env.DELIVERY_OTP_REQUIRED = '0'
 process.env.DELIVERY_PROOF_REQUIRED = '0'
+process.env.DELIVERY_SIGNATURE_REQUIRED = '0'
+process.env.DELIVERY_GPS_REQUIRED = '0'
 
 const app = createApp()
 const suffix = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`
@@ -126,6 +129,7 @@ before(async () => {
       role: 'CUSTOMER',
       phone: '+15550002222',
       passwordHash: await hashPassword('TestCust!234'),
+      emailVerifiedAt: new Date(),
     },
   })
   createdUserIds.push(customerUser.id)
@@ -137,6 +141,7 @@ before(async () => {
       role: 'CUSTOMER',
       phone: '+15550003333',
       passwordHash: await hashPassword('TestCust!234'),
+      emailVerifiedAt: new Date(),
     },
   })
   createdUserIds.push(otherCustomer.id)
@@ -160,7 +165,9 @@ before(async () => {
       riderId,
       status: 'placed',
       deliveryType: 'express',
-      paymentLabel: 'Test card',
+      paymentLabel: 'COD',
+      paymentStatus: 'unpaid',
+      codExpectedAmount: 25,
       addressLine: '100 Test Ave, New York, NY',
       productSubtotal: 20,
       deliveryCharge: 5,
@@ -201,6 +208,7 @@ after(async () => {
     await prisma.orderItem.deleteMany({ where: { orderId: { in: createdOrderIds } } })
     await prisma.orderCharge.deleteMany({ where: { orderId: { in: createdOrderIds } } })
     await prisma.orderMessage.deleteMany({ where: { orderId: { in: createdOrderIds } } })
+    await deleteTestParcelHistory(createdOrderIds)
     await prisma.order.deleteMany({ where: { id: { in: createdOrderIds } } })
   }
   if (createdAddressIds.length) {
@@ -257,7 +265,7 @@ test('Confirm → Pickup → Deliver advances status; skip is rejected', async (
 
   const verify = await api('POST', `/rider/orders/${orderNumber}/verify-pickup`, {
     token,
-    body: { code: orderNumber },
+    body: { code: orderNumber, itemQuantities: [{ sku: `IT-SKU-${suffix}`, actualQuantity: 1 }], condition: 'intact' },
   })
   assert.equal(verify.status, 200)
   assert.equal(verify.body?.ok, true)
@@ -266,8 +274,8 @@ test('Confirm → Pickup → Deliver advances status; skip is rejected', async (
   assert.equal(pickup.status, 200)
   assert.equal(pickup.body?.status, 'out_for_delivery')
 
-  const deliver = await api('POST', `/rider/orders/${orderNumber}/deliver`, { token, body: {} })
-  assert.equal(deliver.status, 200)
+  const deliver = await api('POST', `/rider/orders/${orderNumber}/deliver`, { token, body: { collectedAmount: 25 } })
+  assert.equal(deliver.status, 200, JSON.stringify(deliver.body))
   assert.equal(deliver.body?.status, 'delivered')
 })
 
@@ -282,7 +290,7 @@ test('Rider GPS POST stores coords; customer tracking GET returns them', async (
       riderId,
       status: 'out_for_delivery',
       deliveryType: 'express',
-      paymentLabel: 'Test card',
+      paymentLabel: 'COD',
       addressLine: '100 Test Ave, New York, NY',
       productSubtotal: 12,
       deliveryCharge: 3,
@@ -367,7 +375,7 @@ test('Unauthorized rider cannot update another rider order; concurrent status co
       riderId,
       status: 'placed',
       deliveryType: 'standard',
-      paymentLabel: 'Test card',
+      paymentLabel: 'COD',
       addressLine: '100 Test Ave',
       productSubtotal: 10,
       deliveryCharge: 2,

@@ -115,10 +115,14 @@ before(async () => {
       storeId,
       riderId,
       status: 'out_for_delivery',
+      pickupVerifiedAt: new Date(),
+      pickupQuantityVerified: true,
+      pickupPackageCondition: 'intact',
       deliveryType: 'express',
       paymentLabel: 'Visa',
       paymentStatus: 'paid',
       addressLine: '900 Admin Gate St',
+      addressJson: { lat: 24.8607, lng: 67.0011 },
       productSubtotal: 10,
       deliveryCharge: 2,
       serviceCharge: 0,
@@ -181,12 +185,29 @@ test('Admin cannot mark delivered with OTP but missing proof when proof required
 })
 
 test('Admin can mark delivered when OTP and proof satisfy env gates', async () => {
-  // Ensure OTP verified (from previous test) and attach a real proof file.
+  // Ensure OTP verified (from previous test) and attach real photo + signature + GPS proofs.
   await saveDeliveryProof({
     orderId,
     riderId,
     buffer: Buffer.from([0xff, 0xd8, 0xff, 0xd9]),
     mimeType: 'image/jpeg',
+    kind: 'photo',
+    lat: 24.8607,
+    lng: 67.0011,
+    addressJson: { lat: 24.8607, lng: 67.0011 },
+  })
+  await saveDeliveryProof({
+    orderId,
+    riderId,
+    buffer: Buffer.concat([
+      Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64'),
+      Buffer.alloc(900),
+    ]),
+    mimeType: 'image/png',
+    kind: 'signature',
+    lat: 24.8607,
+    lng: 67.0011,
+    addressJson: { lat: 24.8607, lng: 67.0011 },
   })
 
   const res = await api('POST', `/admin/orders/${orderNumber}/status`, { status: 'delivered' })

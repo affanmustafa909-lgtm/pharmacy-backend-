@@ -296,10 +296,13 @@ export async function verifyDeliveryOtp(input: {
 
   const candidate = hashDeliveryOtp(order.id, normalized)
   if (candidate !== order.deliveryOtpHash) {
-    await prisma.order.update({
-      where: { id: order.id },
+    const attempt = await prisma.order.updateMany({
+      where: { id: order.id, status: 'out_for_delivery', deliveryOtpVerifiedAt: null,
+        deliveryOtpHash: order.deliveryOtpHash, deliveryOtpAttempts: { lt: OTP_MAX_ATTEMPTS },
+        deliveryOtpExpiresAt: { gt: new Date() } },
       data: { deliveryOtpAttempts: { increment: 1 } },
     })
+    if (attempt.count !== 1) throw new HttpError(409, 'OTP changed or attempts are exhausted', 'OTP_CONFLICT')
     throw new HttpError(400, 'Incorrect delivery OTP', 'OTP_INVALID')
   }
 
@@ -310,6 +313,8 @@ export async function verifyDeliveryOtp(input: {
       status: 'out_for_delivery',
       deliveryOtpVerifiedAt: null,
       deliveryOtpHash: order.deliveryOtpHash,
+      deliveryOtpAttempts: { lt: OTP_MAX_ATTEMPTS },
+      deliveryOtpExpiresAt: { gt: verifiedAt },
     },
     data: {
       deliveryOtpVerifiedAt: verifiedAt,

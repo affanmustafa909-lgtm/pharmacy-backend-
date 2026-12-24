@@ -10,7 +10,7 @@ import { prisma } from '../lib/prisma.js'
 import { requireAuth, requireRole } from '../middleware/auth.js'
 import { dec, money } from '../services/money.js'
 import { dec2, ensureDefaultAccounts, postSalesReturnCogsJournal, postSalesReturnJournal } from '../services/accounting.js'
-import { assertStoreAccess, canManageOrders, writeAudit } from '../services/permissions.js'
+import { assertStoreAccess, canManageOrders, resolveAuthorizedStores, writeAudit } from '../services/permissions.js'
 
 const execFileAsync = promisify(execFile)
 const PRIVATE_BACKUP_DIR = path.resolve('private-backups')
@@ -1272,8 +1272,13 @@ erpPhase2Router.post('/backup/export', async (req, res, next) => {
 erpPhase2Router.get('/controlled-register', async (req, res, next) => {
   try {
     const storeId = String(req.query.storeId ?? '').trim()
-    if (storeId) await assertStoreAccess(req.user!, storeId)
-    const storeWhere = storeId ? { storeId } : {}
+    const allowed = await resolveAuthorizedStores(req.user!, storeId)
+    const storeWhere =
+      allowed === null
+        ? {}
+        : allowed.length === 1
+          ? { storeId: allowed[0] }
+          : { storeId: { in: allowed } }
 
     const [orderEntries, manualEntries] = await Promise.all([
       prisma.orderItem.findMany({

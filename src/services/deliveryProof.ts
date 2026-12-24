@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { HttpError } from '../lib/http.js'
 import { prisma } from '../lib/prisma.js'
 import { deliveryProofRequired } from './deliveryPolicy.js'
@@ -16,7 +16,21 @@ fs.mkdirSync(PROOF_DIR, { recursive: true })
 const ALLOWED = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp'])
 const MAX_BYTES = 5 * 1024 * 1024
 
-export type ProofKind = 'photo' | 'signature' | 'failed_evidence'
+export function detectProofMime(buffer: Buffer): 'image/png' | 'image/jpeg' | 'image/webp' | null {
+  if (buffer.length >= 8 && buffer.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return 'image/png'
+  if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return 'image/jpeg'
+  if (buffer.length >= 12 && buffer.toString('ascii', 0, 4) === 'RIFF' &&
+      buffer.toString('ascii', 8, 12) === 'WEBP') return 'image/webp'
+  return null
+}
+
+export type ProofKind =
+  | 'photo'
+  | 'signature'
+  | 'failed_evidence'
+  | 'pickup_damage'
+  | 'exception_evidence'
+  | 'return_evidence'
 
 export function assertProofReadyForDelivery(
   _orderId: string,
@@ -34,17 +48,29 @@ export function assertProofReadyForDelivery(
   }
 }
 
-export async function countPodEvidence(orderId: string) {
+export async function countPodEvidence(orderId: string, attemptStartedAt?: Date | null) {
   const rows = await prisma.deliveryProof.findMany({
-    where: { orderId },
+    where: { orderId, ...(attemptStartedAt ? { createdAt: { gte: attemptStartedAt } } : {}) },
     select: { kind: true, gpsVerified: true },
   })
   return {
     photo: rows.filter((r) => r.kind === 'photo').length,
     signature: rows.filter((r) => r.kind === 'signature').length,
     failedEvidence: rows.filter((r) => r.kind === 'failed_evidence').length,
-    gpsVerified: rows.some((r) => r.gpsVerified),
-    total: rows.length,
+    pickupDamage: rows.filter((r) => r.kind === 'pickup_damage').length,
+    exceptionEvidence: rows.filter((r) => r.kind === 'exception_evidence').length,
+    returnEvidence: rows.filter((r) => r.kind === 'return_evidence').length,
+    gpsVerified: rows.some(
+      (r) =>
+        r.gpsVerified &&
+        (r.kind === 'photo' || r.kind === 'signature'),
+    ),
+    total: rows.filter(
+      (r) =>
+        r.kind !== 'pickup_damage' &&
+        r.kind !== 'exception_evidence' &&
+        r.kind !== 'return_evidence',
+    ).length,
   }
 }
 
@@ -68,16 +94,20 @@ export async function saveDeliveryProof(input: {
   if (input.buffer.byteLength > MAX_BYTES) {
     throw new HttpError(400, 'Proof image must be 5 MB or smaller')
   }
-
-  // Duplicate protection: one signature / one failed evidence per order (photos may append).
-  if (kind === 'signature' || kind === 'failed_evidence') {
-    const existing = await prisma.deliveryProof.findFirst({
-      where: { orderId: input.orderId, kind },
-      select: { id: true },
-    })
-    if (existing) {
-      throw new HttpError(409, `A ${kind.replace('_', ' ')} was already submitted for this order`, 'POD_DUPLICATE')
-    }
+  if (input.buffer.byteLength < 1) {
+    throw new HttpError(400, 'Proof image is empty')
+  }
+  const detected = detectProofMime(input.buffer)
+  const declared = input.mimeType === 'image/jpg' ? 'image/jpeg' : input.mimeType
+  if (!detected || detected !== declared) throw new HttpError(400, 'Proof image type does not match its contents')
+  if ((input.lat == null) !== (input.lng == null) ||
+      (input.lat != null && (!Number.isFinite(input.lat) || input.lat < -90 || input.lat > 90)) ||
+      (input.lng != null && (!Number.isFinite(input.lng) || input.lng < -180 || input.lng > 180))) {
+    throw new HttpError(400, 'Provide valid latitude and longitude together')
+  }
+  // Blank / near-empty canvas exports are tiny; require a real ink capture for signatures.
+  if (kind === 'signature' && input.buffer.byteLength < 800) {
+    throw new HttpError(400, 'Signature is empty — ask the customer to sign on screen')
   }
 
   let gpsVerified = false
@@ -99,23 +129,48 @@ export async function saveDeliveryProof(input: {
     input.mimeType === 'image/png' ? '.png' : input.mimeType === 'image/webp' ? '.webp' : '.jpg'
   const storageKey = `pod-${kind}-${randomBytes(16).toString('hex')}${ext}`
   const fullPath = path.join(PROOF_DIR, storageKey)
-  fs.writeFileSync(fullPath, input.buffer)
-
-  const proof = await prisma.deliveryProof.create({
-    data: {
-      orderId: input.orderId,
-      riderId: input.riderId,
-      kind,
-      storageKey,
-      mimeType: input.mimeType,
-      byteSize: input.buffer.byteLength,
-      lat: lat ?? undefined,
-      lng: lng ?? undefined,
-      gpsVerified,
-      gpsDistanceM: gpsDistanceM ?? undefined,
-      note: input.note?.trim() || '',
-    },
-  })
+  const contentHash = createHash('sha256').update(input.buffer).digest('hex')
+  let written = false
+  let proof
+  try {
+    proof = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "Order" WHERE id = ${input.orderId} FOR UPDATE`
+      const order = await tx.order.findUnique({ where: { id: input.orderId }, select: {
+        riderId: true, status: true, lastDeliveryRetryAt: true,
+      } })
+      if (!order || order.riderId !== input.riderId || !['preparing', 'out_for_delivery', 'delivery_failed'].includes(order.status)) {
+        throw new HttpError(409, 'Order changed before proof was saved')
+      }
+      const existing = await tx.deliveryProof.findUnique({
+        where: { orderId_kind_contentHash: { orderId: input.orderId, kind, contentHash } },
+      })
+      if (existing) {
+        if (order.lastDeliveryRetryAt && existing.createdAt < order.lastDeliveryRetryAt) {
+          throw new HttpError(409, 'Capture new evidence for the current delivery attempt', 'POD_DUPLICATE')
+        }
+        return existing
+      }
+      if (kind === 'signature' || kind === 'failed_evidence') {
+        const duplicate = await tx.deliveryProof.findFirst({ where: { orderId: input.orderId, kind } })
+        if (duplicate) throw new HttpError(409, `A ${kind.replace('_', ' ')} was already submitted for this order`, 'POD_DUPLICATE')
+      }
+      fs.writeFileSync(fullPath, input.buffer, { flag: 'wx' })
+      written = true
+      return tx.deliveryProof.create({ data: {
+        orderId: input.orderId, riderId: input.riderId, kind, storageKey, contentHash,
+        mimeType: input.mimeType, byteSize: input.buffer.byteLength,
+        lat: lat ?? undefined, lng: lng ?? undefined, gpsVerified,
+        gpsDistanceM: gpsDistanceM ?? undefined, note: input.note?.trim() || '',
+      } })
+    })
+  } catch (error) {
+    if (written) {
+      // A commit response can be lost. Keep the file if the database cannot confirm its absence.
+      const saved = await prisma.deliveryProof.findFirst({ where: { storageKey }, select: { id: true } }).catch(() => undefined)
+      if (saved === null) fs.unlinkSync(fullPath)
+    }
+    throw error
+  }
 
   return {
     id: proof.id,

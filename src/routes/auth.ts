@@ -6,11 +6,15 @@ import multer from 'multer'
 import { z } from 'zod'
 import { checkPassword, hashPassword, signToken } from '../lib/auth.js'
 import { HttpError } from '../lib/http.js'
-import { isWithinPakistan } from '../lib/pakistanBoundary.js'
-import { normalizePakistanPhone, normalizePakistanRegion } from '../lib/pakistanAddress.js'
 import { prisma } from '../lib/prisma.js'
 import { requireAuth } from '../middleware/auth.js'
 import { formatAddressLine, geocodeStructuredAddress } from '../services/geocode.js'
+import {
+  buildPasswordResetEmail,
+  buildRegistrationVerificationEmail,
+  sendMail,
+  smtpConfigured,
+} from '../services/mail.js'
 import { loadStoreAccess, writeAudit } from '../services/permissions.js'
 
 const profilePhotoDir = path.resolve('uploads/profiles')
@@ -165,6 +169,19 @@ const registerSchema = z.object({
 
 export const authRouter = Router()
 
+authRouter.get('/stores', async (_req, res, next) => {
+  try {
+    const stores = await prisma.store.findMany({
+      where: { status: { not: 'archived' } },
+      select: { id: true, code: true, name: true, status: true },
+      orderBy: { name: 'asc' },
+    })
+    res.json({ stores })
+  } catch (error) {
+    next(error)
+  }
+})
+
 authRouter.post('/register', async (req, res, next) => {
   try {
     const body = registerSchema.parse(req.body)
@@ -207,8 +224,7 @@ authRouter.post('/register', async (req, res, next) => {
       },
     }).catch(() => undefined)
 
-    // Signup address is saved as default only when it is fully verified for Pakistan.
-    // Invalid or incomplete address details must not block customer registration.
+    // If address / city details were supplied during sign up, save a default delivery address
     const hasAddressParts = Boolean(
       body.street?.trim() || body.subCity?.trim() || body.city?.trim() || body.country?.trim(),
     )
@@ -219,15 +235,7 @@ authRouter.post('/register', async (req, res, next) => {
       const state = body.state?.trim() || ''
       const country = body.country?.trim() || ''
       const postalCode = body.postalCode?.trim() || ''
-      const line = formatAddressLine({
-        street,
-        subCity,
-        city,
-        state,
-        postalCode,
-        country: country || 'Pakistan',
-      })
-
+      const line = formatAddressLine({ street, subCity, city, state, postalCode, country })
       if (line) {
         const geocoded = await geocodeStructuredAddress({
           street,
@@ -235,56 +243,62 @@ authRouter.post('/register', async (req, res, next) => {
           city,
           state,
           postalCode,
-          country: country || 'Pakistan',
+          country,
           line,
         }).catch(() => null)
-
-        const normalizedPhone = normalizePakistanPhone(body.phone ?? '')
-        const normalizedRegion = normalizePakistanRegion(state || geocoded?.state || '')
-        const verifiedPakistanPlace = Boolean(
-          geocoded &&
-          geocoded.country.trim().toLowerCase() === 'pakistan' &&
-          isWithinPakistan(geocoded.latitude, geocoded.longitude),
-        )
-
-        if (
-          normalizedPhone &&
-          normalizedRegion &&
-          verifiedPakistanPlace &&
-          (!country || ['pk', 'pak', 'pakistan'].includes(country.toLowerCase()))
-        ) {
-          await prisma.customerAddress.create({
-            data: {
-              customerId: user.id,
-              label: 'Home',
-              line,
-              street: street || geocoded!.street,
-              subCity: subCity || geocoded!.subCity,
-              city: city || geocoded!.city,
-              state: normalizedRegion,
-              country: 'Pakistan',
-              postalCode: postalCode || geocoded!.postalCode,
-              phone: normalizedPhone,
-              latitude: geocoded!.latitude,
-              longitude: geocoded!.longitude,
-              isDefault: true,
-            },
-          }).catch(() => undefined)
-        }
+        await prisma.customerAddress.create({
+          data: {
+            customerId: user.id,
+            label: 'Home',
+            line,
+            street: street || geocoded?.street || '',
+            subCity: subCity || geocoded?.subCity || '',
+            city: city || geocoded?.city || '',
+            state: state || geocoded?.state || '',
+            country: country || geocoded?.country || '',
+            postalCode: postalCode || geocoded?.postalCode || '',
+            latitude: geocoded?.latitude ?? null,
+            longitude: geocoded?.longitude ?? null,
+            isDefault: true,
+          },
+        }).catch(() => undefined)
       }
     }
 
-    // Create an admin notice so the new registration is visible in the dashboard notifications too
-    await prisma.notice.create({
-      data: {
-        title: 'New customer registered',
-        body: `${user.name} (${user.email}) created an account in the mobile app.`,
-        at: 'Just now',
-        page: 'customers',
-      },
-    }).catch(() => undefined)
+    if (!smtpConfigured()) {
+      throw new HttpError(
+        503,
+        'Email verification is required but SMTP is not configured on this server.',
+        'SMTP_NOT_CONFIGURED',
+      )
+    }
 
-    res.status(201).json(await buildUserPayload(user))
+    const code = String(crypto.randomInt(100000, 999999))
+    const emailVerificationToken = await hashPassword(code)
+    const emailVerificationExpires = new Date(Date.now() + 15 * 60 * 1000)
+    await prisma.user.update({
+      where: { id: user.id },
+      data: { emailVerificationToken, emailVerificationExpires, emailVerifiedAt: null },
+    })
+
+    const regMail = buildRegistrationVerificationEmail({
+      customerName: user.name,
+      code,
+      expiresMinutes: 15,
+    })
+    await sendMail({
+      to: email,
+      subject: 'Verify your Hera Pharmacy account',
+      text: regMail.text,
+      html: regMail.html,
+    })
+
+    res.status(201).json({
+      needsEmailVerification: true,
+      email,
+      expiresInMinutes: 15,
+      message: 'We sent a verification code to your email. Enter it in the app to finish registration.',
+    })
   } catch (error) {
     next(
       error instanceof z.ZodError
@@ -314,13 +328,119 @@ authRouter.post('/forgot-password', async (req, res, next) => {
       data: { passwordResetToken, passwordResetExpires },
     })
 
-    // No SMTP wired for password reset yet — log server-side only. Never return the code in API responses.
-    console.info(`[password-reset] ${email} code=${code} expires=${passwordResetExpires.toISOString()}`)
+    if (smtpConfigured()) {
+      const resetMail = buildPasswordResetEmail({ code, expiresMinutes: 15 })
+      await sendMail({
+        to: email,
+        subject: 'Hera Pharmacy password reset code',
+        text: resetMail.text,
+        html: resetMail.html,
+      })
+    } else {
+      console.info(`[password-reset] ${email} code=${code} expires=${passwordResetExpires.toISOString()}`)
+    }
     res.json({
       ok: true,
       message,
       expiresInMinutes: 15,
     })
+  } catch (error) {
+    next(error instanceof z.ZodError ? new HttpError(400, 'Enter a valid email address') : error)
+  }
+})
+
+authRouter.post('/verify-email', async (req, res, next) => {
+  try {
+    const body = z
+      .object({
+        email: z.string().trim().email(),
+        code: z.string().trim().min(4).max(12),
+      })
+      .parse(req.body)
+    const email = body.email.toLowerCase()
+    limit(`verify-email:${email}`)
+    const user = await prisma.user.findUnique({ where: { email } })
+    if (
+      !user ||
+      user.role !== 'CUSTOMER' ||
+      !user.emailVerificationToken ||
+      !user.emailVerificationExpires ||
+      user.emailVerificationExpires.getTime() < Date.now()
+    ) {
+      throw new HttpError(400, 'Verification code is invalid or expired')
+    }
+    const valid = await checkPassword(body.code, user.emailVerificationToken)
+    if (!valid) throw new HttpError(400, 'Verification code is invalid or expired')
+
+    const verified = await prisma.user.update({
+      where: { id: user.id },
+      data: {
+        emailVerifiedAt: new Date(),
+        emailVerificationToken: null,
+        emailVerificationExpires: null,
+      },
+    })
+
+    await prisma.notice.create({
+      data: {
+        title: 'New customer registered',
+        body: `${verified.name} (${verified.email}) verified their email in the mobile app.`,
+        at: 'Just now',
+        page: 'customers',
+      },
+    }).catch(() => undefined)
+
+    await writeAudit({
+      actorId: user.id,
+      action: 'customer.email_verified',
+      detail: 'Customer verified registration email',
+      meta: { source: 'mobile_app' },
+    }).catch(() => undefined)
+
+    res.json(await buildUserPayload(verified))
+  } catch (error) {
+    next(
+      error instanceof z.ZodError
+        ? new HttpError(400, error.issues[0]?.message || 'Check your verification code')
+        : error,
+    )
+  }
+})
+
+authRouter.post('/resend-verification', async (req, res, next) => {
+  try {
+    const body = z.object({ email: z.string().trim().email() }).parse(req.body)
+    const email = body.email.toLowerCase()
+    limit(`resend-verify:${email}`)
+    const message = 'If that account needs verification, a new code has been sent.'
+    const user = await prisma.user.findUnique({ where: { email } })
+    if (!user || user.role !== 'CUSTOMER' || user.emailVerifiedAt) {
+      res.json({ ok: true, message, expiresInMinutes: 15 })
+      return
+    }
+    if (!smtpConfigured()) {
+      throw new HttpError(503, 'Email delivery is not configured.', 'SMTP_NOT_CONFIGURED')
+    }
+    const code = String(crypto.randomInt(100000, 999999))
+    await prisma.user.update({
+      where: { id: user.id },
+      data: {
+        emailVerificationToken: await hashPassword(code),
+        emailVerificationExpires: new Date(Date.now() + 15 * 60 * 1000),
+      },
+    })
+    const regMail = buildRegistrationVerificationEmail({
+      customerName: user.name,
+      code,
+      expiresMinutes: 15,
+    })
+    await sendMail({
+      to: email,
+      subject: 'Verify your Hera Pharmacy account',
+      text: regMail.text,
+      html: regMail.html,
+    })
+    res.json({ ok: true, message, expiresInMinutes: 15 })
   } catch (error) {
     next(error instanceof z.ZodError ? new HttpError(400, 'Enter a valid email address') : error)
   }
@@ -464,6 +584,8 @@ authRouter.post('/login', async (req, res, next) => {
         email: z.string().trim().min(3).max(160).optional(),
         phone: z.string().trim().min(6).max(40).optional(),
         password: z.string().min(6),
+        portalMode: z.enum(['admin', 'store']).optional(),
+        storeId: z.string().trim().min(1).optional(),
       })
       .refine((value) => Boolean(value.email?.trim() || value.phone?.trim()), {
         message: 'Enter your email or phone number',
@@ -499,8 +621,19 @@ authRouter.post('/login', async (req, res, next) => {
     if (!user) {
       throw new HttpError(401, 'Account not found.', 'USER_NOT_FOUND')
     }
+    if (user.blocked) {
+      throw new HttpError(403, 'This account is inactive or blocked. Contact your administrator.', 'ACCOUNT_BLOCKED')
+    }
     if (!(await checkPassword(body.password, user.passwordHash))) {
       throw new HttpError(401, 'Invalid credentials.', 'INVALID_CREDENTIALS')
+    }
+
+    if (user.role === 'CUSTOMER' && !user.emailVerifiedAt) {
+      throw new HttpError(
+        403,
+        'Verify your email before signing in. Use the code we sent when you registered, or request a new one.',
+        'EMAIL_NOT_VERIFIED',
+      )
     }
 
     if (user.role === 'RIDER') {
@@ -529,6 +662,51 @@ authRouter.post('/login', async (req, res, next) => {
       // Approved but deactivated or not yet assigned a pharmacy by admin.
       if (!rider.active || !rider.storeId) {
         throw new HttpError(403, 'Account inactive.', 'RIDER_INACTIVE')
+      }
+    }
+
+    if (user.role === 'STAFF') {
+      const staffAccess = await loadStoreAccess({
+        id: user.id,
+        role: user.role,
+        storeId: user.storeId,
+        email: user.email,
+        name: user.name,
+      })
+      if (staffAccess.length === 0) {
+        throw new HttpError(
+          403,
+          'No active pharmacy branch is assigned to this account. Contact your Super Admin.',
+        )
+      }
+      if (body.portalMode === 'store' && body.storeId) {
+        const targetStore = await prisma.store.findFirst({
+          where: { id: body.storeId, status: { not: 'archived' } },
+          select: { id: true, name: true },
+        })
+        if (!targetStore) {
+          throw new HttpError(404, 'Selected pharmacy branch was not found.')
+        }
+        if (!staffAccess.some((item) => item.storeId === targetStore.id)) {
+          throw new HttpError(
+            403,
+            `This account is not assigned to ${targetStore.name}. Please select your assigned pharmacy branch.`,
+          )
+        }
+      }
+    } else if (body.portalMode === 'store') {
+      if (user.role !== 'ADMIN') {
+        throw new HttpError(403, 'Store Portal is restricted to pharmacy staff and administrators.')
+      }
+      if (!body.storeId) {
+        throw new HttpError(400, 'Select your pharmacy branch to sign in.')
+      }
+      const targetStore = await prisma.store.findFirst({
+        where: { id: body.storeId, status: { not: 'archived' } },
+        select: { id: true },
+      })
+      if (!targetStore) {
+        throw new HttpError(404, 'Selected pharmacy branch was not found.')
       }
     }
 

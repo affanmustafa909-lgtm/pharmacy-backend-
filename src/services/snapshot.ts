@@ -322,6 +322,7 @@ export async function buildSnapshot(actor: AuthUser) {
     })),
     orders: orders.slice(0, 50).map((order) => ({
       id: order.number,
+      checkoutGroupId: order.checkoutGroupId,
       customerId: order.customerId,
       customerName: order.customer.name,
       customerEmail: order.customer.email,
@@ -362,6 +363,15 @@ export async function buildSnapshot(actor: AuthUser) {
         order.codCollectedAmount != null ? money(order.codCollectedAmount) : null,
       codCollectedAt: order.codCollectedAt?.toISOString() ?? null,
       codCollectionNote: order.codCollectionNote || '',
+      pickupVerification: {
+        verified: Boolean(order.pickupVerifiedAt) && Boolean(order.pickupQuantityVerified) && !order.pickupRejectedAt,
+        verifiedAt: order.pickupVerifiedAt?.toISOString() ?? null,
+        quantityVerified: Boolean(order.pickupQuantityVerified),
+        packageCondition: order.pickupPackageCondition || null,
+        packageCode: order.pickupPackageCode || null,
+        rejectedAt: order.pickupRejectedAt?.toISOString() ?? null,
+        rejectionReason: order.pickupRejectionReason || '',
+      },
       deliveryVerification: {
         otpRequired: process.env.DELIVERY_OTP_REQUIRED !== '0',
         otpVerified: Boolean(order.deliveryOtpVerifiedAt),
@@ -379,6 +389,18 @@ export async function buildSnapshot(actor: AuthUser) {
         emailError: order.deliveryOtpEmailError || null,
         proofRequired: process.env.DELIVERY_PROOF_REQUIRED === '1',
         proofCount: order.deliveryProofs?.length ?? 0,
+        photoCount: (order.deliveryProofs ?? []).filter(
+          (p) => (p as { kind?: string }).kind !== 'signature' && (p as { kind?: string }).kind !== 'failed_evidence',
+        ).length,
+        signatureCount: (order.deliveryProofs ?? []).filter(
+          (p) => (p as { kind?: string }).kind === 'signature',
+        ).length,
+        signatureRequired: process.env.DELIVERY_SIGNATURE_REQUIRED !== '0',
+        gpsRequired: process.env.DELIVERY_GPS_REQUIRED !== '0',
+        gpsVerified:
+          Boolean((order as { podGpsVerified?: boolean }).podGpsVerified) ||
+          (order.deliveryProofs ?? []).some((p) => (p as { gpsVerified?: boolean }).gpsVerified),
+        deliveredAt: order.deliveredAt?.toISOString() ?? null,
       },
       createdAt: order.createdAt.toISOString(),
       productSubtotal: money(order.productSubtotal),

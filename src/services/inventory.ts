@@ -58,9 +58,11 @@ export async function recordStockMovement(input: {
   reason: StockMovementReason
   note?: string
   orderNumber?: string
+  batchNumber?: string
   userId?: string | null
+  tx?: DbClient
 }) {
-  return prisma.$transaction(async (tx) => {
+  const run = async (tx: DbClient) => {
     // Prevent duplicate stock movements for the same order.
     if (input.orderNumber) {
       const existing = await tx.stockMovement.findFirst({
@@ -68,6 +70,7 @@ export async function recordStockMovement(input: {
           orderNumber: input.orderNumber,
           productId: input.productId,
           reason: input.reason,
+          ...(input.reason === 'delivery_return' && input.batchNumber ? { batchNumber: input.batchNumber } : {}),
         },
       })
 
@@ -144,9 +147,12 @@ export async function recordStockMovement(input: {
       }
     } else if (input.quantity > 0) {
       if (batches.length > 0) {
-        const openBatch = batches.find(
-          (batch) => !isExpired(batch.expiry),
-        )
+        const matching = input.batchNumber ? batches.filter((batch) => batch.batchNumber === input.batchNumber) : []
+        if (input.reason === 'delivery_return' && (!input.batchNumber || matching.length !== 1 || isExpired(matching[0].expiry))) {
+          throw new HttpError(409, 'Confirm the unique, unexpired returned batch before restocking', 'RETURN_BATCH_REQUIRED')
+        }
+        const openBatch = input.batchNumber ? matching.find((batch) => !isExpired(batch.expiry)) :
+          batches.find((batch) => !isExpired(batch.expiry))
 
         if (openBatch) {
           await tx.inventoryBatch.update({
@@ -186,6 +192,7 @@ export async function recordStockMovement(input: {
         reason: input.reason,
         note: input.note ?? '',
         orderNumber: input.orderNumber ?? '',
+        batchNumber: input.batchNumber ?? '',
         userId: input.userId ?? null,
       },
     })
@@ -202,5 +209,6 @@ export async function recordStockMovement(input: {
     })
 
     return movement
-  })
+  }
+  return input.tx ? run(input.tx) : prisma.$transaction(run)
 }

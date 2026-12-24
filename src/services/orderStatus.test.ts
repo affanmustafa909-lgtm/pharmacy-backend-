@@ -31,5 +31,5 @@ test('pickup flow uses ready_for_pickup / collected', () => {
 test('cancelled terminal rules', () => {
   assert.doesNotThrow(() => assertStatusTransition('express', 'preparing', 'cancelled'))
   assert.throws(() => assertStatusTransition('express', 'delivered', 'cancelled'), /cannot be cancelled/)
-  assert.throws(() => assertStatusTransition('express', 'cancelled', 'preparing'), /Cancelled orders/)
+  assert.throws(() => assertStatusTransition('express', 'cancelled', 'preparing'), /Closed orders/)
 })

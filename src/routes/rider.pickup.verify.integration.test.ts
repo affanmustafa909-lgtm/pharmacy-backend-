@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { deleteTestParcelHistory } from '../testSupport/parcelCleanup.js'
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import test, { after, before } from 'node:test'
@@ -158,6 +159,7 @@ before(async () => {
       role: 'CUSTOMER',
       phone: '+15550004222',
       passwordHash: await hashPassword('TestCust!234'),
+      emailVerifiedAt: new Date(),
     },
   })
   createdUserIds.push(customerUser.id)
@@ -230,6 +232,7 @@ after(async () => {
   if (createdOrderIds.length) {
     await prisma.orderActivity.deleteMany({ where: { orderId: { in: createdOrderIds } } })
     await prisma.orderItem.deleteMany({ where: { orderId: { in: createdOrderIds } } })
+    await deleteTestParcelHistory(createdOrderIds)
     await prisma.order.deleteMany({ where: { id: { in: createdOrderIds } } })
   }
   if (createdProductIds.length) {
@@ -262,7 +265,7 @@ test('verify-pickup accepts order number for assigned rider and exposes rack + s
 
   const verify = await api('POST', `/rider/orders/${orderNumber}/verify-pickup`, {
     token,
-    body: { code: orderNumber },
+    body: { code: orderNumber, itemQuantities: [{ sku: productSku, actualQuantity: 1 }], condition: 'intact' },
   })
   assert.equal(verify.status, 200)
   assert.equal(verify.body?.ok, true)
@@ -275,7 +278,7 @@ test('verify-pickup accepts medicine SKU/barcode and rejects unrelated codes + o
 
   const bad = await api('POST', `/rider/orders/${orderNumber}/verify-pickup`, {
     token,
-    body: { code: 'UNRELATED-999' },
+    body: { code: 'UNRELATED-999', itemQuantities: [{ sku: productSku, actualQuantity: 1 }] },
   })
   // Already verified in previous test with order number — replay with different code must fail.
   assert.equal(bad.status, 409)
@@ -316,7 +319,7 @@ test('verify-pickup accepts medicine SKU/barcode and rejects unrelated codes + o
 
   const skuOk = await api('POST', `/rider/orders/${secondNumber}/verify-pickup`, {
     token,
-    body: { code: productSku },
+    body: { code: productSku, itemQuantities: [{ sku: productSku, actualQuantity: 1 }], condition: 'intact' },
   })
   assert.equal(skuOk.status, 200)
   assert.equal(skuOk.body?.matched, 'sku')
@@ -356,7 +359,7 @@ test('verify-pickup accepts medicine SKU/barcode and rejects unrelated codes + o
 
   const barcodeOk = await api('POST', `/rider/orders/${thirdNumber}/verify-pickup`, {
     token,
-    body: { code: productBarcode },
+    body: { code: productBarcode, itemQuantities: [{ sku: productSku, actualQuantity: 1 }], condition: 'intact' },
   })
   assert.equal(barcodeOk.status, 200)
   assert.equal(barcodeOk.body?.matched, 'barcode')
@@ -364,13 +367,13 @@ test('verify-pickup accepts medicine SKU/barcode and rejects unrelated codes + o
   const otherToken = tokenFor(otherRiderUser, 'RIDER', storeId)
   const forbidden = await api('POST', `/rider/orders/${thirdNumber}/verify-pickup`, {
     token: otherToken,
-    body: { code: thirdNumber },
+    body: { code: thirdNumber, itemQuantities: [{ sku: productSku, actualQuantity: 1 }] },
   })
   assert.equal(forbidden.status, 404)
 
   const idempotent = await api('POST', `/rider/orders/${thirdNumber}/verify-pickup`, {
     token,
-    body: { code: productBarcode },
+    body: { code: productBarcode, itemQuantities: [{ sku: productSku, actualQuantity: 1 }], condition: 'intact' },
   })
   assert.equal(idempotent.status, 200)
   assert.equal(idempotent.body?.alreadyVerified, true)
@@ -424,7 +427,7 @@ test('pickup requires prior verify-pickup', async () => {
 
   const verify = await api('POST', `/rider/orders/${number}/verify-pickup`, {
     token,
-    body: { code: number },
+    body: { code: number, itemQuantities: [{ sku: productSku, actualQuantity: 1 }], condition: 'intact' },
   })
   assert.equal(verify.status, 200)
 

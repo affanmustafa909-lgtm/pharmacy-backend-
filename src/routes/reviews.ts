@@ -11,6 +11,10 @@ import { requireAuth, requireRole } from '../middleware/auth.js'
 import { assertCanModerateProductReviews } from '../services/permissions.js'
 import { REVIEW_COMMENT_MAX, listMyStoreReviews, submitStoreReview } from '../services/storeReviews.js'
 import {
+  listMyRiderReviews,
+  submitRiderReview,
+} from '../services/riderReviews.js'
+import {
   PRODUCT_REVIEW_MAX_PHOTOS,
   listMyProductReviews,
   listPublicProductReviews,
@@ -234,6 +238,34 @@ reviewsRouter.get('/mine', async (req, res, next) => {
   try {
     const reviews = await listMyStoreReviews(req.user!.id)
     res.json({ reviews })
+  } catch (error) {
+    next(error)
+  }
+})
+
+reviewsRouter.post('/rider/orders/:number', async (req, res, next) => {
+  try {
+    const body = z.object({
+      rating: z.number().int().min(1).max(5),
+      comment: z.string().trim().max(500).optional(),
+    }).parse(req.body)
+    const review = await submitRiderReview({
+      customerId: req.user!.id,
+      orderNumber: req.params.number,
+      rating: body.rating,
+      comment: body.comment,
+    })
+    res.status(201).json({ review })
+  } catch (error) {
+    next(error instanceof z.ZodError
+      ? new HttpError(400, error.issues[0]?.message || 'Check the rider review details')
+      : error)
+  }
+})
+
+reviewsRouter.get('/rider/mine', async (req, res, next) => {
+  try {
+    res.json({ reviews: await listMyRiderReviews(req.user!.id) })
   } catch (error) {
     next(error)
   }
