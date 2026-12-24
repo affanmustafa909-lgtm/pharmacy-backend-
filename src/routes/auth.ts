@@ -9,6 +9,12 @@ import { HttpError } from '../lib/http.js'
 import { prisma } from '../lib/prisma.js'
 import { requireAuth } from '../middleware/auth.js'
 import { formatAddressLine, geocodeStructuredAddress } from '../services/geocode.js'
+import {
+  buildPasswordResetEmail,
+  buildRegistrationVerificationEmail,
+  sendMail,
+  smtpConfigured,
+} from '../services/mail.js'
 import { loadStoreAccess, writeAudit } from '../services/permissions.js'
 
 const profilePhotoDir = path.resolve('uploads/profiles')
@@ -259,17 +265,40 @@ authRouter.post('/register', async (req, res, next) => {
       }
     }
 
-    // Create an admin notice so the new registration is visible in the dashboard notifications too
-    await prisma.notice.create({
-      data: {
-        title: 'New customer registered',
-        body: `${user.name} (${user.email}) created an account in the mobile app.`,
-        at: 'Just now',
-        page: 'customers',
-      },
-    }).catch(() => undefined)
+    if (!smtpConfigured()) {
+      throw new HttpError(
+        503,
+        'Email verification is required but SMTP is not configured on this server.',
+        'SMTP_NOT_CONFIGURED',
+      )
+    }
 
-    res.status(201).json(await buildUserPayload(user))
+    const code = String(crypto.randomInt(100000, 999999))
+    const emailVerificationToken = await hashPassword(code)
+    const emailVerificationExpires = new Date(Date.now() + 15 * 60 * 1000)
+    await prisma.user.update({
+      where: { id: user.id },
+      data: { emailVerificationToken, emailVerificationExpires, emailVerifiedAt: null },
+    })
+
+    const regMail = buildRegistrationVerificationEmail({
+      customerName: user.name,
+      code,
+      expiresMinutes: 15,
+    })
+    await sendMail({
+      to: email,
+      subject: 'Verify your Hera Pharmacy account',
+      text: regMail.text,
+      html: regMail.html,
+    })
+
+    res.status(201).json({
+      needsEmailVerification: true,
+      email,
+      expiresInMinutes: 15,
+      message: 'We sent a verification code to your email. Enter it in the app to finish registration.',
+    })
   } catch (error) {
     next(
       error instanceof z.ZodError
@@ -299,13 +328,119 @@ authRouter.post('/forgot-password', async (req, res, next) => {
       data: { passwordResetToken, passwordResetExpires },
     })
 
-    // No SMTP wired for password reset yet — log server-side only. Never return the code in API responses.
-    console.info(`[password-reset] ${email} code=${code} expires=${passwordResetExpires.toISOString()}`)
+    if (smtpConfigured()) {
+      const resetMail = buildPasswordResetEmail({ code, expiresMinutes: 15 })
+      await sendMail({
+        to: email,
+        subject: 'Hera Pharmacy password reset code',
+        text: resetMail.text,
+        html: resetMail.html,
+      })
+    } else {
+      console.info(`[password-reset] ${email} code=${code} expires=${passwordResetExpires.toISOString()}`)
+    }
     res.json({
       ok: true,
       message,
       expiresInMinutes: 15,
     })
+  } catch (error) {
+    next(error instanceof z.ZodError ? new HttpError(400, 'Enter a valid email address') : error)
+  }
+})
+
+authRouter.post('/verify-email', async (req, res, next) => {
+  try {
+    const body = z
+      .object({
+        email: z.string().trim().email(),
+        code: z.string().trim().min(4).max(12),
+      })
+      .parse(req.body)
+    const email = body.email.toLowerCase()
+    limit(`verify-email:${email}`)
+    const user = await prisma.user.findUnique({ where: { email } })
+    if (
+      !user ||
+      user.role !== 'CUSTOMER' ||
+      !user.emailVerificationToken ||
+      !user.emailVerificationExpires ||
+      user.emailVerificationExpires.getTime() < Date.now()
+    ) {
+      throw new HttpError(400, 'Verification code is invalid or expired')
+    }
+    const valid = await checkPassword(body.code, user.emailVerificationToken)
+    if (!valid) throw new HttpError(400, 'Verification code is invalid or expired')
+
+    const verified = await prisma.user.update({
+      where: { id: user.id },
+      data: {
+        emailVerifiedAt: new Date(),
+        emailVerificationToken: null,
+        emailVerificationExpires: null,
+      },
+    })
+
+    await prisma.notice.create({
+      data: {
+        title: 'New customer registered',
+        body: `${verified.name} (${verified.email}) verified their email in the mobile app.`,
+        at: 'Just now',
+        page: 'customers',
+      },
+    }).catch(() => undefined)
+
+    await writeAudit({
+      actorId: user.id,
+      action: 'customer.email_verified',
+      detail: 'Customer verified registration email',
+      meta: { source: 'mobile_app' },
+    }).catch(() => undefined)
+
+    res.json(await buildUserPayload(verified))
+  } catch (error) {
+    next(
+      error instanceof z.ZodError
+        ? new HttpError(400, error.issues[0]?.message || 'Check your verification code')
+        : error,
+    )
+  }
+})
+
+authRouter.post('/resend-verification', async (req, res, next) => {
+  try {
+    const body = z.object({ email: z.string().trim().email() }).parse(req.body)
+    const email = body.email.toLowerCase()
+    limit(`resend-verify:${email}`)
+    const message = 'If that account needs verification, a new code has been sent.'
+    const user = await prisma.user.findUnique({ where: { email } })
+    if (!user || user.role !== 'CUSTOMER' || user.emailVerifiedAt) {
+      res.json({ ok: true, message, expiresInMinutes: 15 })
+      return
+    }
+    if (!smtpConfigured()) {
+      throw new HttpError(503, 'Email delivery is not configured.', 'SMTP_NOT_CONFIGURED')
+    }
+    const code = String(crypto.randomInt(100000, 999999))
+    await prisma.user.update({
+      where: { id: user.id },
+      data: {
+        emailVerificationToken: await hashPassword(code),
+        emailVerificationExpires: new Date(Date.now() + 15 * 60 * 1000),
+      },
+    })
+    const regMail = buildRegistrationVerificationEmail({
+      customerName: user.name,
+      code,
+      expiresMinutes: 15,
+    })
+    await sendMail({
+      to: email,
+      subject: 'Verify your Hera Pharmacy account',
+      text: regMail.text,
+      html: regMail.html,
+    })
+    res.json({ ok: true, message, expiresInMinutes: 15 })
   } catch (error) {
     next(error instanceof z.ZodError ? new HttpError(400, 'Enter a valid email address') : error)
   }
@@ -491,6 +626,14 @@ authRouter.post('/login', async (req, res, next) => {
     }
     if (!(await checkPassword(body.password, user.passwordHash))) {
       throw new HttpError(401, 'Invalid credentials.', 'INVALID_CREDENTIALS')
+    }
+
+    if (user.role === 'CUSTOMER' && !user.emailVerifiedAt) {
+      throw new HttpError(
+        403,
+        'Verify your email before signing in. Use the code we sent when you registered, or request a new one.',
+        'EMAIL_NOT_VERIFIED',
+      )
     }
 
     if (user.role === 'RIDER') {

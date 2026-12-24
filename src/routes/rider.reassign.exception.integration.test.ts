@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { deleteTestParcelHistory } from '../testSupport/parcelCleanup.js'
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import test, { after, before } from 'node:test'
@@ -117,6 +118,7 @@ before(async () => {
       storeId,
       active: true,
       approvalStatus: 'approved',
+      isOnline: true,
     },
   })
   riderBId = riderB.id
@@ -176,6 +178,7 @@ before(async () => {
   })
   orderId = order.id
   createdOrderIds.push(orderId)
+  await prisma.deliveryParcel.create({ data: { orderId, currentRiderId: riderAId, state: 'in_transit', pickedUpAt: new Date() } })
 
   server = http.createServer(app)
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
@@ -190,6 +193,7 @@ after(async () => {
   if (createdOrderIds.length) {
     await prisma.orderActivity.deleteMany({ where: { orderId: { in: createdOrderIds } } })
     await prisma.orderItem.deleteMany({ where: { orderId: { in: createdOrderIds } } })
+    await deleteTestParcelHistory(createdOrderIds)
     await prisma.order.deleteMany({ where: { id: { in: createdOrderIds } } })
   }
   if (createdRiderIds.length) {
@@ -201,7 +205,7 @@ after(async () => {
   }
 })
 
-test('Previous rider loses access after mid-lifecycle reassignment; new rider gains it', async () => {
+test('Mid-lifecycle reassignment requires a confirmed handover', async () => {
   const adminToken = tokenFor(adminUser, 'ADMIN')
   const tokenA = tokenFor(riderAUser, 'RIDER', storeId)
   const tokenB = tokenFor(riderBUser, 'RIDER', storeId)
@@ -209,14 +213,26 @@ test('Previous rider loses access after mid-lifecycle reassignment; new rider ga
   const beforeA = await api('GET', `/rider/orders/${orderNumber}`, { token: tokenA })
   assert.equal(beforeA.status, 200)
 
+  await prisma.rider.update({ where: { id: riderBId }, data: { isOnline: false } })
+  const offlineAssign = await api('POST', `/admin/orders/${orderNumber}/assign-rider`, {
+    token: adminToken,
+    body: { riderId: riderBId },
+  })
+  assert.equal(offlineAssign.status, 400)
+  assert.match(String(offlineAssign.body?.message || ''), /offline/i)
+  await prisma.rider.update({ where: { id: riderBId }, data: { isOnline: true } })
+
   const reassign = await api('POST', `/admin/orders/${orderNumber}/assign-rider`, {
     token: adminToken,
     body: { riderId: riderBId },
   })
-  assert.equal(reassign.status, 200)
-  assert.equal(reassign.body?.riderId, riderBId)
-  assert.equal(reassign.body?.status, 'out_for_delivery')
-  assert.equal(reassign.body?.previousRiderId, riderAId)
+  assert.equal(reassign.status, 409)
+  const handover = await api('POST', `/rider/orders/${orderNumber}/handover`, {
+    token: tokenA, body: { toRiderId: riderBId, reason: 'Route change' },
+  })
+  assert.equal(handover.status, 201)
+  const accepted = await api('POST', `/rider/handovers/${handover.body.handover.id}/accept`, { token: tokenB })
+  assert.equal(accepted.status, 200)
 
   const db = await prisma.order.findUniqueOrThrow({ where: { id: orderId } })
   assert.equal(db.riderId, riderBId)
@@ -229,22 +245,7 @@ test('Previous rider loses access after mid-lifecycle reassignment; new rider ga
   const afterB = await api('GET', `/rider/orders/${orderNumber}`, { token: tokenB })
   assert.equal(afterB.status, 200)
 
-  const history = await prisma.orderActivity.findMany({
-    where: { orderId, label: 'Rider reassigned' },
-  })
-  assert.ok(history.length >= 1)
-
-  const notifyB = await prisma.riderNotification.findFirst({
-    where: { riderId: riderBId, title: 'Order reassigned to you' },
-    orderBy: { createdAt: 'desc' },
-  })
-  assert.ok(notifyB)
-
-  const notifyA = await prisma.riderNotification.findFirst({
-    where: { riderId: riderAId, title: 'Order reassigned' },
-    orderBy: { createdAt: 'desc' },
-  })
-  assert.ok(notifyA)
+  assert.equal(await prisma.parcelCustodyEvent.count({ where: { kind: 'handover_completed', parcel: { orderId } } }), 1)
 })
 
 test('Only assigned rider can report exception; cooldown blocks duplicate; ack does not deliver', async () => {
@@ -294,19 +295,20 @@ test('Only assigned rider can report exception; cooldown blocks duplicate; ack d
 
 test('Concurrent reassignment: second request conflicts', async () => {
   const adminToken = tokenFor(adminUser, 'ADMIN')
-  // Put order back on A for conflict probe.
-  await prisma.order.update({
-    where: { id: orderId },
-    data: { riderId: riderAId, status: 'preparing' },
-  })
-
-  const first = await api('POST', `/admin/orders/${orderNumber}/assign-rider`, {
+  const fresh = await prisma.order.create({ data: {
+    number: `${orderNumber}-CONFLICT`, customerId: customerUser.id, storeId, riderId: riderAId,
+    status: 'preparing', deliveryType: 'express', paymentLabel: 'Visa', paymentStatus: 'paid',
+    addressLine: 'Test address', productSubtotal: 20, deliveryCharge: 4,
+    serviceCharge: 0, bfpCharge: 0, discount: 0, total: 24,
+  } })
+  createdOrderIds.push(fresh.id)
+  const first = await api('POST', `/admin/orders/${fresh.number}/assign-rider`, {
     token: adminToken,
     body: { riderId: riderBId },
   })
   assert.equal(first.status, 200)
 
-  const second = await api('POST', `/admin/orders/${orderNumber}/assign-rider`, {
+  const second = await api('POST', `/admin/orders/${fresh.number}/assign-rider`, {
     token: adminToken,
     body: { riderId: riderBId },
   })

@@ -322,6 +322,7 @@ export async function buildSnapshot(actor: AuthUser) {
     })),
     orders: orders.slice(0, 50).map((order) => ({
       id: order.number,
+      checkoutGroupId: order.checkoutGroupId,
       customerId: order.customerId,
       customerName: order.customer.name,
       customerEmail: order.customer.email,
@@ -362,6 +363,15 @@ export async function buildSnapshot(actor: AuthUser) {
         order.codCollectedAmount != null ? money(order.codCollectedAmount) : null,
       codCollectedAt: order.codCollectedAt?.toISOString() ?? null,
       codCollectionNote: order.codCollectionNote || '',
+      pickupVerification: {
+        verified: Boolean(order.pickupVerifiedAt) && Boolean(order.pickupQuantityVerified) && !order.pickupRejectedAt,
+        verifiedAt: order.pickupVerifiedAt?.toISOString() ?? null,
+        quantityVerified: Boolean(order.pickupQuantityVerified),
+        packageCondition: order.pickupPackageCondition || null,
+        packageCode: order.pickupPackageCode || null,
+        rejectedAt: order.pickupRejectedAt?.toISOString() ?? null,
+        rejectionReason: order.pickupRejectionReason || '',
+      },
       deliveryVerification: {
         otpRequired: process.env.DELIVERY_OTP_REQUIRED !== '0',
         otpVerified: Boolean(order.deliveryOtpVerifiedAt),

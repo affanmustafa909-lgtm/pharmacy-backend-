@@ -4,6 +4,14 @@ import { buildCurrencyConfig, normalizeCurrency, normalizeCurrencyCode } from '.
 import { listScopedRiderNotifications } from './notifications.js'
 import { money } from './money.js'
 import { listRiderCodWallet } from './codCash.js'
+import { getRiderReviewSummary } from './riderReviews.js'
+import { getRiderOfferSummary } from './riderOffers.js'
+import { pakistanDateKey, pakistanDayEndUtc, pakistanDayStartUtc } from './riderWorkingHours.js'
+import {
+  getRiderLedgerSummary,
+  isRiderPayoutConfigured,
+  normalizeRiderPayoutConfig,
+} from './riderEarnings.js'
 
 export type EarningsRange =
   | 'today'
@@ -14,11 +22,22 @@ export type EarningsRange =
   | 'custom'
 
 function startOfLocalDay(d: Date) {
-  return new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, 0, 0, 0)
+  return pakistanDayStartUtc(pakistanDateKey(d))
 }
 
 function endOfLocalDay(d: Date) {
-  return new Date(d.getFullYear(), d.getMonth(), d.getDate(), 23, 59, 59, 999)
+  return new Date(pakistanDayEndUtc(pakistanDateKey(d)).getTime() - 1)
+}
+
+function parseReportingDate(value?: string): Date | null {
+  if (!value) return null
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value)
+  if (!match) {
+    const date = new Date(value)
+    return Number.isNaN(date.getTime()) ? null : date
+  }
+  const date = pakistanDayStartUtc(value)
+  return !Number.isNaN(date.getTime()) && pakistanDateKey(date) === value ? date : null
 }
 
 /** Resolve inclusive local-day window for earnings / history filters. */
@@ -30,9 +49,9 @@ export function resolveRangeWindow(
   const now = new Date()
   if (range === 'lifetime') return { from: null, to: null, label: 'Lifetime' }
   if (range === 'custom') {
-    const from = fromIso ? new Date(fromIso) : null
-    const to = toIso ? new Date(toIso) : null
-    if (!from || Number.isNaN(from.getTime()) || !to || Number.isNaN(to.getTime())) {
+    const from = parseReportingDate(fromIso)
+    const to = parseReportingDate(toIso)
+    if (!from || Number.isNaN(from.getTime()) || !to || Number.isNaN(to.getTime()) || from > to) {
       throw new Error('Custom range requires valid from and to dates')
     }
     return { from: startOfLocalDay(from), to: endOfLocalDay(to), label: 'Custom' }
@@ -41,17 +60,15 @@ export function resolveRangeWindow(
     return { from: startOfLocalDay(now), to: endOfLocalDay(now), label: 'Today' }
   }
   if (range === 'yesterday') {
-    const y = new Date(now)
-    y.setDate(y.getDate() - 1)
+    const y = new Date(now.getTime() - 86_400_000)
     return { from: startOfLocalDay(y), to: endOfLocalDay(y), label: 'Yesterday' }
   }
   if (range === 'week') {
-    const from = startOfLocalDay(now)
-    from.setDate(from.getDate() - 6)
-    return { from, to: endOfLocalDay(now), label: 'This week' }
+    const from = new Date(startOfLocalDay(now).getTime() - 6 * 86_400_000)
+    return { from, to: endOfLocalDay(now), label: 'Last 7 days' }
   }
   // month
-  const from = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0)
+  const from = pakistanDayStartUtc(`${pakistanDateKey(now).slice(0, 7)}-01`)
   return { from, to: endOfLocalDay(now), label: 'This month' }
 }
 
@@ -71,11 +88,11 @@ function deliveredWhere(riderId: string, from: Date | null, to: Date | null): Pr
   }
 }
 
-export async function buildRiderDashboard(riderId: string, storeId: string) {
+export async function buildRiderDashboard(riderId: string) {
   const now = new Date()
   const todayFrom = startOfLocalDay(now)
   const todayTo = endOfLocalDay(now)
-  const monthFrom = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0)
+  const monthFrom = pakistanDayStartUtc(`${pakistanDateKey(now).slice(0, 7)}-01`)
 
   const [
     rider,
@@ -103,7 +120,6 @@ export async function buildRiderDashboard(riderId: string, storeId: string) {
     prisma.order.findMany({
       where: {
         riderId,
-        storeId,
         deliveryType: { not: 'pickup' },
         status: { in: ['placed', 'preparing', 'out_for_delivery'] },
       },
@@ -144,9 +160,11 @@ export async function buildRiderDashboard(riderId: string, storeId: string) {
 
   const setting = await prisma.setting.findUnique({
     where: { id: 'default' },
-    select: { currency: true },
+    select: { currency: true, riderPayoutConfig: true },
   })
   const currencyConfig = buildCurrencyConfig(setting?.currency)
+  const payoutConfig = normalizeRiderPayoutConfig(setting?.riderPayoutConfig)
+  const payoutRulesConfigured = isRiderPayoutConfigured(payoutConfig)
 
   return {
     online: rider.isOnline,
@@ -176,7 +194,13 @@ export async function buildRiderDashboard(riderId: string, storeId: string) {
       heldAmount: money((wallet as { unsubmittedTotal?: number }).unsubmittedTotal ?? 0),
       note: 'COD cash held for pharmacy handover — not rider earnings',
     },
-    payoutRulesConfigured: false,
+    payoutRulesConfigured,
+    payoutRules: payoutRulesConfigured
+      ? {
+          fixedPerDelivery: payoutConfig.fixedPerDelivery,
+          percentOfDeliveryFee: payoutConfig.percentOfDeliveryFee,
+        }
+      : null,
     activeOrders: pendingActive.map((order) => ({
       number: order.number,
       status: order.status,
@@ -206,6 +230,7 @@ export async function buildRiderEarnings(
   const orders = await prisma.order.findMany({
     where: deliveredWhere(riderId, window.from, window.to),
     select: {
+      id: true,
       number: true,
       deliveredAt: true,
       deliveryCharge: true,
@@ -227,9 +252,31 @@ export async function buildRiderEarnings(
     ) / 100
   const setting = await prisma.setting.findUnique({
     where: { id: 'default' },
-    select: { currency: true },
+    select: { currency: true, riderPayoutConfig: true },
   })
   const currencyConfig = buildCurrencyConfig(setting?.currency)
+  const payoutConfig = normalizeRiderPayoutConfig(setting?.riderPayoutConfig)
+  const payoutRulesConfigured = isRiderPayoutConfigured(payoutConfig)
+  const [ledgerSummary, ledgerEntries] = payoutRulesConfigured
+    ? await Promise.all([
+        getRiderLedgerSummary(riderId, window),
+        orders.length > 0
+          ? prisma.riderEarningLedger.findMany({
+              where: {
+                riderId,
+                source: 'delivery_fee',
+                orderId: { in: orders.map((order) => order.id) },
+              },
+              select: { orderId: true, status: true, netAmount: true },
+            })
+          : Promise.resolve([]),
+      ])
+    : [null, []] as const
+  const entryByOrder = new Map(
+    ledgerEntries
+      .filter((entry) => entry.orderId != null)
+      .map((entry) => [entry.orderId as string, entry]),
+  )
 
   return {
     range: window.label,
@@ -238,7 +285,13 @@ export async function buildRiderEarnings(
     currency: normalizeCurrency(currencyConfig.code),
     currencyCode: normalizeCurrencyCode(currencyConfig.code),
     currencyConfig,
-    payoutRulesConfigured: false,
+    payoutRulesConfigured,
+    payoutRules: payoutRulesConfigured
+      ? {
+          fixedPerDelivery: payoutConfig.fixedPerDelivery,
+          percentOfDeliveryFee: payoutConfig.percentOfDeliveryFee,
+        }
+      : null,
     bonusesSupported: false,
     deductionsSupported: false,
     /**
@@ -248,28 +301,180 @@ export async function buildRiderEarnings(
     associatedDeliveryFees,
     bonuses: 0,
     deductions: 0,
-    /** No rider commission / salary ledger exists yet. */
-    netEarnings: null as number | null,
-    pendingPayout: null as number | null,
-    paidAmount: null as number | null,
+    netEarnings: ledgerSummary ? ledgerSummary.netEarnings : null,
+    pendingPayout: ledgerSummary ? ledgerSummary.pendingPayout : null,
+    paidAmount: ledgerSummary ? ledgerSummary.paid : null,
+    ledgerBalance: ledgerSummary
+      ? {
+          pending: ledgerSummary.pending,
+          approved: ledgerSummary.approved,
+          payable: ledgerSummary.payable,
+          paid: ledgerSummary.paid,
+          reversed: ledgerSummary.reversed,
+        }
+      : null,
     codCollectedOnTrips,
     codNote: 'COD collected from customers is pharmacy cash — excluded from earnings',
-    missingRequirements: [
-      'Rider commission / fee-share rule',
-      'Rider payout / settlement ledger',
-      'Bonus and deduction records',
-    ],
-    deliveries: orders.map((order) => ({
-      orderNumber: order.number,
-      deliveredAt: order.deliveredAt?.toISOString() ?? null,
-      customerName: order.customer.name,
-      deliveryFee: money(order.deliveryCharge),
-      orderTotal: money(order.total),
-      paymentLabel: order.paymentLabel,
-      codCollected: money(order.codCollectedAmount ?? 0),
-      /** Payout status unknown until rider pay rules exist */
-      paymentStatus: 'not_configured' as const,
-    })),
+    missingRequirements: payoutRulesConfigured
+      ? []
+      : [
+          'Rider commission / fee-share rule',
+          'Rider payout / settlement ledger',
+          'Bonus and deduction records',
+        ],
+    deliveries: orders.map((order) => {
+      const entry = entryByOrder.get(order.id)
+      return {
+        orderNumber: order.number,
+        deliveredAt: order.deliveredAt?.toISOString() ?? null,
+        customerName: order.customer.name,
+        deliveryFee: money(order.deliveryCharge),
+        orderTotal: money(order.total),
+        paymentLabel: order.paymentLabel,
+        codCollected: money(order.codCollectedAmount ?? 0),
+        paymentStatus: payoutRulesConfigured
+          ? entry?.status ?? 'not_posted'
+          : ('not_configured' as const),
+        earningAmount: entry ? Number(entry.netAmount) : null,
+      }
+    }),
+  }
+}
+
+export function calculateAverageDeliveryDurationMinutes(durationsMinutes: number[]) {
+  const valid = durationsMinutes.filter((value) => Number.isFinite(value) && value >= 0)
+  if (valid.length === 0) return null
+  return Math.round((valid.reduce((sum, value) => sum + value, 0) / valid.length) * 10) / 10
+}
+
+export function calculateFailedDeliveryRate(completedCount: number, failedCount: number) {
+  const eligible = completedCount + failedCount
+  if (eligible <= 0) return null
+  return Math.round((failedCount / eligible) * 1000) / 10
+}
+
+export async function buildRiderPerformanceAnalytics(
+  riderId: string,
+  range: EarningsRange,
+  fromIso?: string,
+  toIso?: string,
+) {
+  const window = resolveRangeWindow(range, fromIso, toIso)
+
+  const [deliveredOrders, failedOrders, reviewSummary, offerSummary] = await Promise.all([
+    prisma.order.findMany({
+      where: {
+        riderId,
+        status: 'delivered',
+        deliveryType: { not: 'pickup' },
+        ...(window.from || window.to
+          ? {
+              deliveredAt: {
+                ...(window.from ? { gte: window.from } : {}),
+                ...(window.to ? { lte: window.to } : {}),
+              },
+            }
+          : {}),
+      },
+      select: {
+        number: true,
+        deliveredAt: true,
+        pickupVerifiedAt: true,
+        deliveryCharge: true,
+      },
+    }),
+    prisma.order.findMany({
+      where: {
+        riderId,
+        status: 'delivery_failed',
+        deliveryType: { not: 'pickup' },
+        ...(window.from || window.to
+          ? {
+              deliveryFailedAt: {
+                ...(window.from ? { gte: window.from } : {}),
+                ...(window.to ? { lte: window.to } : {}),
+              },
+            }
+          : {}),
+      },
+      select: { number: true, deliveryFailedAt: true },
+    }),
+    getRiderReviewSummary(riderId, window),
+    getRiderOfferSummary(riderId, window),
+  ])
+
+  const durations = deliveredOrders.flatMap((order) => {
+    if (!order.pickupVerifiedAt || !order.deliveredAt) return []
+    const minutes = (order.deliveredAt.getTime() - order.pickupVerifiedAt.getTime()) / 60000
+    return minutes >= 0 && Number.isFinite(minutes) ? [minutes] : []
+  })
+
+  const completedCount = deliveredOrders.length
+  const failedCount = new Set(failedOrders.map((order) => order.number)).size
+  const associatedDeliveryFees = Math.round(
+    deliveredOrders.reduce((sum, order) => sum + money(order.deliveryCharge), 0) * 100,
+  ) / 100
+
+  const setting = await prisma.setting.findUnique({
+    where: { id: 'default' },
+    select: { currency: true, riderPayoutConfig: true },
+  })
+  const currencyConfig = buildCurrencyConfig(setting?.currency)
+  const payoutConfig = normalizeRiderPayoutConfig(setting?.riderPayoutConfig)
+  const payoutRulesConfigured = isRiderPayoutConfigured(payoutConfig)
+  const ledgerSummary = payoutRulesConfigured
+    ? await getRiderLedgerSummary(riderId, window)
+    : null
+
+  return {
+    range: window.label,
+    from: window.from?.toISOString() ?? null,
+    to: window.to?.toISOString() ?? null,
+    currency: normalizeCurrency(currencyConfig.code),
+    currencyCode: normalizeCurrencyCode(currencyConfig.code),
+    currencyConfig,
+    payoutRulesConfigured,
+    payoutRules: payoutRulesConfigured
+      ? {
+          fixedPerDelivery: payoutConfig.fixedPerDelivery,
+          percentOfDeliveryFee: payoutConfig.percentOfDeliveryFee,
+        }
+      : null,
+    completedDeliveries: completedCount,
+    averageDeliveryTimeMinutes: calculateAverageDeliveryDurationMinutes(durations),
+    averageDeliveryTimeLabel:
+      durations.length === 0 ? null : `${calculateAverageDeliveryDurationMinutes(durations)} min`,
+    validDurationCount: durations.length,
+    customerRating: reviewSummary.averageRating,
+    customerRatingCount: reviewSummary.reviewCount,
+    ratingDistribution: reviewSummary.distribution,
+    customerRatingStatus: reviewSummary.reviewCount > 0 ? 'available' as const : 'not_available' as const,
+    customerRatingReason: reviewSummary.reviewCount > 0
+      ? 'Verified customer reviews linked to delivered orders.'
+      : 'No rider ratings have been submitted yet.',
+    acceptanceRate: offerSummary.acceptanceRate,
+    acceptedCount: offerSummary.acceptedCount,
+    eligibleOfferCount: offerSummary.denominator,
+    acceptanceStatus: offerSummary.denominator > 0 ? 'available' as const : 'not_available' as const,
+    acceptanceReason:
+      'Accepted / (accepted + rejected + expired) offers. Cancelled, reassigned, pending, and never-notified offers are excluded.',
+    failedDeliveries: failedCount,
+    failedDeliveryRate: calculateFailedDeliveryRate(completedCount, failedCount),
+    failedDeliveryDenominator: completedCount + failedCount,
+    failedDeliveryFormula: 'unique delivery_failed orders / (delivered + unique delivery_failed orders)',
+    monthlyEarnings: {
+      amount: associatedDeliveryFees,
+      status: payoutRulesConfigured
+        ? ('configured_ledger_earnings' as const)
+        : ('associated_delivery_fees_not_rider_payout' as const),
+      netEarnings: ledgerSummary ? ledgerSummary.netEarnings : (null as number | null),
+      pendingPayout: ledgerSummary ? ledgerSummary.pendingPayout : (null as number | null),
+      paidAmount: ledgerSummary ? ledgerSummary.paid : (null as number | null),
+      codCollectedExcluded: true,
+      payoutNote: payoutRulesConfigured
+        ? `Configured payout rule: fixed ${payoutConfig.fixedPerDelivery} + ${payoutConfig.percentOfDeliveryFee}% of delivery fee. Ledger entries start pending and require admin approval, payout creation, approval, and payment confirmation.`
+        : 'Customer delivery fees are associated with completed trips, not verified rider income. Configure rider payout rules in the admin portal to post ledger entries.',
+    },
   }
 }
 
@@ -301,7 +506,9 @@ export async function buildRiderHistory(
         : status === 'cancelled'
           ? { status: 'cancelled' }
           : status === 'failed'
-            ? { status: { in: ['cancelled'] } }
+            ? { status: 'delivery_failed' }
+            : status === 'returned'
+              ? { status: 'returned_to_pharmacy' }
             : status === 'active'
               ? { status: { in: ['placed', 'preparing', 'out_for_delivery'] } }
               : {}),

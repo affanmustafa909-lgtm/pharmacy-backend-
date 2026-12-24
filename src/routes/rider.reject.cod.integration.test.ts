@@ -32,7 +32,7 @@ const createdOrderIds: string[] = []
 const createdAddressIds: string[] = []
 const createdProductIds: string[] = []
 let demotedPrimaryIds: string[] = []
-let originalStock: number | null = null
+let createdStoreId = ''
 
 function tokenFor(
   user: { id: string; email: string; name: string },
@@ -72,20 +72,18 @@ async function api(
 }
 
 before(async () => {
-  const store = await prisma.store.findFirst({
-    where: { status: 'active', acceptingOrders: true },
-    orderBy: { createdAt: 'asc' },
+  const store = await prisma.store.create({
+    data: { code: `RJ${suffix}`, name: 'Reject Test Pharmacy', address: 'Test address', openUntil: '23:59',
+      city: 'Karachi', country: 'PK', mapLat: 24.8607, mapLng: 67.0011 },
   })
-  assert.ok(store, 'Need an active store')
   storeId = store.id
+  createdStoreId = store.id
 
-  const product = await prisma.product.findFirst({
-    where: { storeId, published: true, held: false, stock: { gte: 5 } },
-    orderBy: { createdAt: 'asc' },
+  const product = await prisma.product.create({
+    data: { storeId, sku: `RJ-${suffix}`, name: 'Reject Test Product', price: 18, stock: 20, published: true, held: false, onlineSale: true },
   })
-  assert.ok(product, 'Need a published in-stock product for placeOrder COD test')
   productId = product.id
-  originalStock = product.stock
+  createdProductIds.push(product.id)
 
   const passwordHash = await hashPassword('RejectCod!234')
 
@@ -220,12 +218,12 @@ after(async () => {
   if (createdProductIds.length) {
     await prisma.product.deleteMany({ where: { id: { in: createdProductIds } } })
   }
-  if (originalStock != null && productId) {
-    await prisma.product.update({ where: { id: productId }, data: { stock: originalStock } }).catch(() => undefined)
-  }
   if (createdUserIds.length) {
     await prisma.customerNotification.deleteMany({ where: { customerId: { in: createdUserIds } } }).catch(() => undefined)
     await prisma.user.deleteMany({ where: { id: { in: createdUserIds } } })
+  }
+  if (createdStoreId) {
+    await prisma.store.delete({ where: { id: createdStoreId } })
   }
 })
 
@@ -429,7 +427,7 @@ test('COD placeOrder starts unpaid; deliver requires exact collection', async ()
   await api('POST', `/rider/orders/${created.number}/confirm`, { token: ownerToken, body: {} })
   const verified = await api('POST', `/rider/orders/${created.number}/verify-pickup`, {
     token: ownerToken,
-    body: { code: created.number },
+    body: { code: created.number, itemQuantities: [{ sku: `RJ-${suffix}`, actualQuantity: 1 }], condition: 'intact' },
   })
   assert.equal(verified.status, 200)
   await api('POST', `/rider/orders/${created.number}/pickup`, { token: ownerToken, body: {} })
@@ -471,6 +469,18 @@ test('COD placeOrder starts unpaid; deliver requires exact collection', async ()
 
 test('Online-paid deliver rejects COD body and leaves paymentStatus paid', async () => {
   const number = `IT-ONL-${suffix}`
+  const txn = await prisma.paymentTransaction.create({
+    data: {
+      transactionId: `TXN-ONL-${suffix}`,
+      customerId: customerUser.id,
+      amount: 25,
+      method: 'debit_card',
+      status: 'succeeded',
+      idempotencyKey: `IDEMP-ONL-${suffix}`,
+      orderNumber: number,
+      paidAt: new Date(),
+    },
+  })
   const order = await prisma.order.create({
     data: {
       number,
@@ -478,9 +488,13 @@ test('Online-paid deliver rejects COD body and leaves paymentStatus paid', async
       storeId,
       riderId,
       status: 'out_for_delivery',
+      pickupVerifiedAt: new Date(),
+      pickupQuantityVerified: true,
+      pickupPackageCondition: 'intact',
       deliveryType: 'express',
       paymentLabel: 'Visa',
       paymentStatus: 'paid',
+      paymentTransactionId: txn.id,
       addressLine: '500 Online Blvd',
       productSubtotal: 20,
       deliveryCharge: 5,

@@ -7,19 +7,24 @@ import { HttpError } from '../lib/http.js'
 import { prisma } from '../lib/prisma.js'
 import { notifyCustomer, notifyRiderInbox } from './notifications.js'
 import { getDeliveryDistanceKm } from './distance.js'
+import { resolveDeliveryDistanceKmForDisplay } from './deliveryDistanceDisplay.js'
 import { formatAddressLine as formatCustomerLine } from './deliveryAddress.js'
 import { geocodeStructuredAddress } from './geocode.js'
 import { codPayload, isCodPaymentLabel } from './cod.js'
 import { dec, money } from './money.js'
 import {
-  attachPaymentToCheckout,
   claimPaymentForCheckout,
   releasePaymentClaim,
 } from './payments.js'
 import { findAssignedRiderForStore } from './riders.js'
+import { listAvailableNetworkRiders, lockAvailableRider, riderOrderCapacity } from './networkRiders.js'
 import { getDeliveryOtpPublicStatus } from './deliveryOtp.js'
 import { formatAppMoney, getActiveCurrencyConfig } from './currency.js'
 import { destinationCoordsFromAddressJson } from './pickupVerify.js'
+import {
+  validateAddressTextVsGps,
+  validateStoreMetroMatchesDeliveryPin,
+} from './deliveryAddressConsistency.js'
 
 export type DeliveryType = 'standard' | 'express' | 'pickup'
 
@@ -29,6 +34,8 @@ const ORDER_NUMBER_BASE = 10480
 export async function allocateNextOrderNumber(
   tx: Prisma.TransactionClient | typeof prisma = prisma,
 ): Promise<string> {
+  // Serialize number allocation until the surrounding order transaction commits.
+  await tx.$queryRaw`SELECT pg_advisory_xact_lock(17081201)::text AS locked`
   const rows = await tx.$queryRaw<Array<{ max: number | null }>>`
     SELECT MAX(CAST(SUBSTRING(number FROM 4) AS INTEGER)) AS max
     FROM "Order"
@@ -149,6 +156,27 @@ export async function quoteOrder(input: {
         400,
         'GPS coordinates are missing. Update your delivery place using Search or Current Location.'
       )
+    }
+
+    const textGps = validateAddressTextVsGps({
+      city: address.city,
+      area: address.subCity,
+      line: address.line,
+      lat: toLat,
+      lng: toLng,
+    })
+    if (!textGps.ok) {
+      throw new HttpError(400, textGps.reason, textGps.code)
+    }
+    const storePin = validateStoreMetroMatchesDeliveryPin({
+      storeLat: store.mapLat,
+      storeLng: store.mapLng,
+      destLat: toLat,
+      destLng: toLng,
+      storeName: store.name,
+    })
+    if (!storePin.ok) {
+      throw new HttpError(400, storePin.reason, storePin.code)
     }
 
     deliveryDistanceKm = await getDeliveryDistanceKm({
@@ -296,7 +324,7 @@ export async function placeOrder(input: {
   promoCode?: string
   prescriptionNumber?: string
   channel?: string
-}) {
+}, options?: { tx: Prisma.TransactionClient; afterCommit: Array<() => Promise<void>>; assignedRider?: Awaited<ReturnType<typeof findAssignedRiderForStore>> }) {
   if (input.deliveryType !== 'pickup' && !input.addressLine.trim()) {
     throw new HttpError(400, 'Add a delivery address')
   }
@@ -323,11 +351,15 @@ export async function placeOrder(input: {
 
   // Assign an active rider when available; otherwise leave waiting for assignment.
   let assignedRider: Awaited<ReturnType<typeof findAssignedRiderForStore>> = null
-  if (input.deliveryType !== 'pickup') {
+    if (input.deliveryType !== 'pickup' && options && 'assignedRider' in options) {
+      assignedRider = options.assignedRider ?? null
+    } else if (input.deliveryType !== 'pickup') {
     assignedRider = await findAssignedRiderForStore(input.storeId)
   }
 
-  const order = await prisma.$transaction(async (tx) => {
+  const createOrder = async (tx: Prisma.TransactionClient) => {
+    if (assignedRider) assignedRider = await lockAvailableRider(tx, assignedRider.id)
+    const number = await allocateNextOrderNumber(tx)
     for (const line of quoted.lines) {
       const updated = await tx.product.updateMany({
         where: { id: line.product.id, stock: { gte: line.quantity } },
@@ -336,7 +368,6 @@ export async function placeOrder(input: {
       if (updated.count !== 1) throw new HttpError(409, `${line.product.name} just sold out`)
     }
     // Never reuse RX numbers after deletes — recycled numbers collide with rider inbox history.
-    const number = await allocateNextOrderNumber(tx)
     for (const line of quoted.lines) {
       const existingMove = await tx.stockMovement.findFirst({
         where: { orderNumber: number, productId: line.product.id, reason: 'order_fulfillment' },
@@ -369,6 +400,16 @@ export async function placeOrder(input: {
     }
     const isCod = isCodPaymentLabel(input.paymentLabel)
     const orderTotal = dec(quoted.charges.total)
+    const destAtCheckout = destinationCoordsFromAddressJson(input.addressJson)
+    const deliveryDistanceKmPersisted =
+      destAtCheckout.latitude != null && destAtCheckout.longitude != null
+        ? resolveDeliveryDistanceKmForDisplay({
+            storedDeliveryDistanceKm: quoted.deliveryDistanceKm,
+            addressJson: input.addressJson,
+            storeLat: quoted.store.mapLat,
+            storeLng: quoted.store.mapLng,
+          })
+        : quoted.deliveryDistanceKm
     const created = await tx.order.create({
       data: {
         number,
@@ -389,7 +430,7 @@ export async function placeOrder(input: {
         recipientName: String(input.recipientName ?? '').trim(),
         recipientPhone: String(input.recipientPhone ?? '').trim(),
         addressJson: input.addressJson,
-        deliveryDistanceKm: quoted.deliveryDistanceKm,
+        deliveryDistanceKm: deliveryDistanceKmPersisted,
         prescriptionNumber: input.prescriptionNumber ?? '',
         codExpectedAmount: isCod ? orderTotal : null,
         productSubtotal: dec(quoted.charges.productSubtotal),
@@ -459,30 +500,37 @@ export async function placeOrder(input: {
     })
 
     return created
-   }, { maxWait: 10000, timeout: 30000 })
-  await notifyCustomer({
-    customerId: input.customerId,
-    type: 'order',
-    title: 'Order placed',
-    body: `${order.number} is confirmed at ${order.store.name}.`,
-    data: { orderNumber: order.number, status: order.status },
-  })
-
-  if (assignedRider) {
-    await notifyRiderInbox({
-      riderId: assignedRider.id,
-      userId: assignedRider.userId,
-      type: 'order',
-      title: 'New delivery order',
-      body: `${order.number} at ${order.store.name} — confirm, pick up the medicine, then deliver to the customer.`,
-      data: {
-        orderNumber: order.number,
-        storeId: order.storeId,
-        status: order.status,
-        action: 'confirm',
-      },
-    })
   }
+  const order = options
+    ? await createOrder(options.tx)
+    : await prisma.$transaction(createOrder, { maxWait: 10000, timeout: 30000 })
+  const notify = async () => {
+    await notifyCustomer({
+      customerId: input.customerId,
+      type: 'order',
+      title: 'Order placed',
+      body: `${order.number} is confirmed at ${order.store.name}.`,
+      data: { orderNumber: order.number, status: order.status },
+    })
+
+    if (assignedRider) {
+      await notifyRiderInbox({
+        riderId: assignedRider.id,
+        userId: assignedRider.userId,
+        type: 'order',
+        title: 'New delivery order',
+        body: `${order.number} at ${order.store.name} — confirm, pick up the medicine, then deliver to the customer.`,
+        data: {
+          orderNumber: order.number,
+          storeId: order.storeId,
+          status: order.status,
+          action: 'confirm',
+        },
+      })
+    }
+  }
+  if (options) options.afterCommit.push(notify)
+  else await notify()
 
   return order
 }
@@ -616,8 +664,8 @@ export function mapOrderDetail(order: {
     transactionId: string
     method: string
     status: string
-    cardLast4: string
-    cardBrand: string
+    cardLast4?: string
+    cardBrand?: string
     paidAt: Date | null
   } | null
   codExpectedAmount?: Prisma.Decimal | null
@@ -640,9 +688,21 @@ export function mapOrderDetail(order: {
   podGpsDistanceM?: number | null
   deliveryFailedAt?: Date | null
   deliveryFailReason?: string | null
+  deliveryReturnInitiatedAt?: Date | null
+  deliveryReturnNote?: string | null
+  deliveryReturnedAt?: Date | null
+  deliveryReturnCondition?: string | null
+  deliveryRetryCount?: number | null
+  lastDeliveryRetryAt?: Date | null
   pickupVerifiedAt?: Date | null
   pickupVerifiedCodeNorm?: string | null
   pickupVerifiedByRiderId?: string | null
+  pickupPackageCode?: string | null
+  pickupPackageCondition?: string | null
+  pickupQuantityVerified?: boolean | null
+  pickupRejectedAt?: Date | null
+  pickupRejectionReason?: string | null
+  pickupRejectedByRiderId?: string | null
   deliveryProofs?: Array<{
     id: string
     kind?: string
@@ -744,17 +804,31 @@ export function mapOrderDetail(order: {
     deliveryVerification: {
       ...getDeliveryOtpPublicStatus(order),
       proofRequired: process.env.DELIVERY_PROOF_REQUIRED === '1',
-      proofCount: order.deliveryProofs?.length ?? 0,
-      photoCount: (order.deliveryProofs ?? []).filter((p) => (p as { kind?: string }).kind !== 'signature' && (p as { kind?: string }).kind !== 'failed_evidence').length,
+      proofCount: (order.deliveryProofs ?? []).filter((p) => {
+        const k = (p as { kind?: string }).kind || 'photo'
+        return k === 'photo' || k === 'signature' || k === 'failed_evidence'
+      }).length,
+      photoCount: (order.deliveryProofs ?? []).filter((p) => ((p as { kind?: string }).kind || 'photo') === 'photo').length,
       signatureCount: (order.deliveryProofs ?? []).filter((p) => (p as { kind?: string }).kind === 'signature').length,
       signatureRequired: process.env.DELIVERY_SIGNATURE_REQUIRED !== '0',
       gpsRequired: process.env.DELIVERY_GPS_REQUIRED !== '0',
-      gpsVerified: Boolean(order.podGpsVerified) || (order.deliveryProofs ?? []).some((p) => (p as { gpsVerified?: boolean }).gpsVerified),
+      gpsVerified:
+        Boolean(order.podGpsVerified) ||
+        (order.deliveryProofs ?? []).some((p) => {
+          const k = (p as { kind?: string }).kind || 'photo'
+          return Boolean((p as { gpsVerified?: boolean }).gpsVerified) && (k === 'photo' || k === 'signature')
+        }),
       podLat: order.podLat ?? null,
       podLng: order.podLng ?? null,
       podGpsDistanceM: order.podGpsDistanceM ?? null,
       deliveryFailedAt: order.deliveryFailedAt?.toISOString() ?? null,
       deliveryFailReason: order.deliveryFailReason || '',
+      deliveryReturnInitiatedAt: order.deliveryReturnInitiatedAt?.toISOString() ?? null,
+      deliveryReturnNote: order.deliveryReturnNote || '',
+      deliveryReturnedAt: order.deliveryReturnedAt?.toISOString() ?? null,
+      deliveryReturnCondition: order.deliveryReturnCondition || '',
+      deliveryRetryCount: order.deliveryRetryCount ?? 0,
+      lastDeliveryRetryAt: order.lastDeliveryRetryAt?.toISOString() ?? null,
       deliveredAt: order.deliveredAt?.toISOString() ?? null,
     },
     deliveryProofs: (order.deliveryProofs ?? []).map((proof) => ({
@@ -772,7 +846,12 @@ export function mapOrderDetail(order: {
     addressLine: order.addressLine,
     recipientName: String(order.recipientName ?? '').trim() || null,
     recipientPhone: String(order.recipientPhone ?? '').trim() || null,
-    deliveryDistanceKm: order.deliveryDistanceKm,
+    deliveryDistanceKm: resolveDeliveryDistanceKmForDisplay({
+      storedDeliveryDistanceKm: order.deliveryDistanceKm,
+      addressJson: order.addressJson,
+      storeLat: order.store.mapLat,
+      storeLng: order.store.mapLng,
+    }),
     storeName: order.store.name,
     storeAddress: order.store.address,
     openUntil: order.store.openUntil,
@@ -791,9 +870,16 @@ export function mapOrderDetail(order: {
       }
     })(),
     pickupVerification: {
-      verified: Boolean(order.pickupVerifiedAt),
+      verified: Boolean(order.pickupVerifiedAt) && !order.pickupRejectedAt,
       verifiedAt: order.pickupVerifiedAt?.toISOString() ?? null,
       verifiedByRiderId: order.pickupVerifiedByRiderId ?? null,
+      packageCode: order.pickupPackageCode || `PKG-${order.number}`,
+      quantityVerified: Boolean(order.pickupQuantityVerified),
+      packageCondition: (order.pickupPackageCondition as 'intact' | 'damaged' | '') || null,
+      damageProofCount: (order.deliveryProofs ?? []).filter((p) => p.kind === 'pickup_damage').length,
+      rejectedAt: order.pickupRejectedAt?.toISOString() ?? null,
+      rejectionReason: order.pickupRejectionReason || '',
+      rejectedByRiderId: order.pickupRejectedByRiderId ?? null,
     },
     riderName: order.rider?.name ?? null,
     riderPhone: order.rider?.phone ?? null,
@@ -1147,67 +1233,81 @@ export async function placeMultiStoreCheckout(input: {
     paymentStatus = 'paid'
   }
 
-  const group = await prisma.checkoutGroup.create({
-    data: {
-      customerId: input.customerId,
-      idempotencyKey: input.idempotencyKey,
-      deliveryType: input.deliveryType,
-      paymentLabel,
-      recipientName: input.recipientName.trim(),
-      recipientPhone: input.recipientPhone.trim(),
-      addressLine: input.addressLine,
-      addressJson: input.addressJson,
-    },
-  })
-
-  const orders = []
+  const afterCommit: Array<() => Promise<void>> = []
+  let result: { groupId: string; orders: Awaited<ReturnType<typeof placeOrder>>[] }
   try {
-    for (const storePlan of plan.stores) {
-      const order = await placeOrder({
-        customerId: input.customerId,
-        customerEmail: input.customerEmail,
-        storeId: storePlan.storeId,
-        addressId,
-        deliveryType: input.deliveryType,
-        paymentLabel,
-        paymentStatus,
-        paymentTransactionId,
-        addressLine: input.addressLine,
-        recipientName: input.recipientName,
-        recipientPhone: input.recipientPhone,
-        addressJson: input.addressJson,
-        checkoutGroupId: group.id,
-        items: storePlan.items.map((item) => ({ productId: item.productId, quantity: item.quantity })),
-        promoCode: input.promoCode,
-        prescriptionNumber: input.prescriptionNumber,
+    result = await prisma.$transaction(async (tx) => {
+      const group = await tx.checkoutGroup.create({
+        data: {
+          customerId: input.customerId,
+          idempotencyKey: input.idempotencyKey,
+          deliveryType: input.deliveryType,
+          paymentLabel,
+          paymentTransactionId,
+          recipientName: input.recipientName.trim(),
+          recipientPhone: input.recipientPhone.trim(),
+          addressLine: input.addressLine,
+          addressJson: input.addressJson,
+        },
       })
-      orders.push(order)
-    }
-  } catch (error) {
-    // Leave a successful simulated payment reusable when no orders were created.
-    if (orders.length === 0) {
-      await prisma.checkoutGroup.delete({ where: { id: group.id } }).catch(() => undefined)
-      if (paymentTransactionId) {
-        await releasePaymentClaim(paymentTransactionId).catch(() => undefined)
+      const orders: Awaited<ReturnType<typeof placeOrder>>[] = []
+      // Reserve one rider for the whole delivery when capacity permits.
+      // If no rider can carry the group, leave every parcel unassigned for dispatch.
+      let assignedRider: Awaited<ReturnType<typeof findAssignedRiderForStore>> = null
+      if (input.deliveryType !== 'pickup') {
+        const preferred = await findAssignedRiderForStore(plan.stores[0]!.storeId)
+        const candidates = await listAvailableNetworkRiders()
+        const eligible = candidates.filter((r) => r.activeOrderCount + plan.stores.length <= riderOrderCapacity())
+        const candidate = eligible.find((r) => r.id === preferred?.id) ?? eligible[0]
+        if (candidate) {
+          const rider = await lockAvailableRider(tx, candidate.id)
+          const active = await tx.order.count({ where: { riderId: candidate.id, deliveryType: { not: 'pickup' },
+            status: { in: ['placed', 'preparing', 'ready_for_pickup', 'collected', 'out_for_delivery'] } } })
+          if (rider && active + plan.stores.length <= riderOrderCapacity()) assignedRider = rider
+        }
       }
-    }
+      for (const storePlan of plan.stores) {
+        orders.push(await placeOrder({
+          customerId: input.customerId,
+          customerEmail: input.customerEmail,
+          storeId: storePlan.storeId,
+          addressId,
+          deliveryType: input.deliveryType,
+          paymentLabel,
+          paymentStatus,
+          paymentTransactionId,
+          addressLine: input.addressLine,
+          recipientName: input.recipientName,
+          recipientPhone: input.recipientPhone,
+          addressJson: input.addressJson,
+          checkoutGroupId: group.id,
+          items: storePlan.items.map((item) => ({ productId: item.productId, quantity: item.quantity })),
+          promoCode: input.promoCode,
+          prescriptionNumber: input.prescriptionNumber,
+        }, { tx, afterCommit, assignedRider }))
+      }
+      if (paymentTransactionId) {
+        await tx.paymentTransaction.update({
+          where: { id: paymentTransactionId }, data: { orderNumber: orders[0]?.number ?? '' },
+        })
+      }
+      return { groupId: group.id, orders }
+    }, { maxWait: 10000, timeout: 60000 })
+  } catch (error) {
+    if (paymentTransactionId) await releasePaymentClaim(paymentTransactionId).catch(() => undefined)
     throw error
   }
 
-  if (paymentTransactionId) {
-    await attachPaymentToCheckout({
-      paymentTransactionId,
-      checkoutGroupId: group.id,
-      orderNumbers: orders.map((order) => order.number),
-    })
-  }
+  // A notification failure must not turn a committed checkout into a failed order.
+  await Promise.allSettled(afterCommit.map((notify) => notify()))
+  const { groupId, orders } = result
 
   const paymentTransaction = paymentTransactionId
     ? await prisma.paymentTransaction.findUnique({ where: { id: paymentTransactionId } })
     : null
 
   return {
-    checkoutGroupId: group.id,
+    checkoutGroupId: groupId,
     orders,
     combinedTotal: Math.round(orders.reduce((sum, order) => sum + money(order.total), 0) * 100) / 100,
     reused: false,

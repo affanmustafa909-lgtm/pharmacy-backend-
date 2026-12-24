@@ -165,6 +165,54 @@ export async function sendAdminTestEmail(to: string) {
   return { ok: true as const, to: target, messageId: result.messageId }
 }
 
+export function buildRegistrationVerificationEmail(input: {
+  customerName: string
+  code: string
+  expiresMinutes: number
+}) {
+  const name = input.customerName.trim() || 'there'
+  const minutes = input.expiresMinutes
+  const text = [
+    'Welcome to Hera Pharmacy',
+    '',
+    `Hi ${name},`,
+    `Your email verification code is: ${input.code}`,
+    `This code expires in ${minutes} minutes.`,
+    '',
+    'Enter this code in the Hera app to finish creating your account.',
+  ].join('\n')
+
+  const html = `
+<div style="font-family:Segoe UI,Arial,sans-serif;line-height:1.5;color:#0f172a;max-width:520px">
+  <h2 style="margin:0 0 12px;color:#0f766e">Hera Pharmacy</h2>
+  <p>Hi ${name},</p>
+  <p>Use this code to verify your email and finish registration:</p>
+  <div style="margin:16px 0;padding:16px;border-radius:12px;background:#ecfdf5;border:1px solid #a7f3d0;text-align:center;font-size:32px;letter-spacing:0.25em;font-weight:800;color:#065f46">${input.code}</div>
+  <p style="color:#64748b;font-size:13px">Expires in ${minutes} minutes.</p>
+</div>`
+
+  return { text, html }
+}
+
+export function buildPasswordResetEmail(input: { code: string; expiresMinutes: number }) {
+  const text = [
+    'Hera Pharmacy password reset',
+    '',
+    `Your reset code is: ${input.code}`,
+    `It expires in ${input.expiresMinutes} minutes.`,
+    '',
+    'If you did not request this, you can ignore this email.',
+  ].join('\n')
+  const html = `
+<div style="font-family:Segoe UI,Arial,sans-serif;line-height:1.5;color:#0f172a;max-width:520px">
+  <h2 style="margin:0 0 12px">Password reset</h2>
+  <p>Your one-time reset code:</p>
+  <div style="margin:16px 0;padding:16px;border-radius:12px;background:#f1f5f9;text-align:center;font-size:28px;letter-spacing:0.2em;font-weight:700">${input.code}</div>
+  <p style="color:#64748b;font-size:13px">Expires in ${input.expiresMinutes} minutes.</p>
+</div>`
+  return { text, html }
+}
+
 export function buildDeliveryOtpEmail(input: {
   pharmacyName: string
   orderNumber: string

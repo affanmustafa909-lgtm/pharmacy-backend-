@@ -5,6 +5,7 @@ import { requireAuth, requireRole } from '../middleware/auth.js'
 import { prisma } from '../lib/prisma.js'
 import { destinationCoordsFromAddressJson } from '../services/pickupVerify.js'
 import { optimizeDeliveryRoute } from '../services/routeOptimize.js'
+import { planMarketplaceRoute } from '../services/marketplaceRoute.js'
 import {
   endDutyBreak,
   endDutyShift,
@@ -135,7 +136,7 @@ riderDutyRouter.post('/route/optimize', async (req, res, next) => {
         deliveryType: { not: 'pickup' },
         ...(body.orderNumbers?.length ? { number: { in: body.orderNumbers } } : {}),
       },
-      include: { store: { select: { id: true, name: true, mapLat: true, mapLng: true } } },
+      include: { store: { select: { id: true, name: true, address: true, mapLat: true, mapLng: true } } },
     })
     if (!orders.length) throw new HttpError(400, 'No active delivery stops to optimize')
 
@@ -167,11 +168,23 @@ riderDutyRouter.post('/route/optimize', async (req, res, next) => {
       origin: { id: 'origin', lat: originLat, lng: originLng, label: 'Start' },
       stops,
     })
+    const marketplacePlan = planMarketplaceRoute({ lat: originLat, lng: originLng }, orders.map((order) => {
+      const dest = destinationCoordsFromAddressJson(order.addressJson)
+      return {
+        orderNumber: order.number, deliveryGroupId: order.checkoutGroupId, storeId: order.store.id, storeName: order.store.name,
+        storeAddress: order.store.address,
+        storePoint: order.store.mapLat == null || order.store.mapLng == null
+          ? null : { lat: order.store.mapLat, lng: order.store.mapLng },
+        destination: { lat: dest.latitude!, lng: dest.longitude! }, address: order.addressLine,
+        needsPickup: order.status === 'preparing',
+      }
+    }))
 
     const byNumber = new Map(orders.map((o) => [o.number, o]))
     res.json({
       route: {
         ...route,
+        marketplacePlan,
         stops: route.orderedStopIds.map((number, index) => {
           const order = byNumber.get(number)!
           const dest = destinationCoordsFromAddressJson(order.addressJson)

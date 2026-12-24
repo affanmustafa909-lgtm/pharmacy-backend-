@@ -1,6 +1,7 @@
 import type { Prisma } from '@prisma/client'
 import { HttpError } from '../lib/http.js'
 import { prisma } from '../lib/prisma.js'
+import { hasRiderCapacity, listAvailableNetworkRiders } from './networkRiders.js'
 
 export async function findAssignedRiderForStore(storeId: string) {
   /** Prefer riders with an active duty shift; fall back to online+not-on-break for backward compatibility. */
@@ -16,13 +17,13 @@ export async function findAssignedRiderForStore(storeId: string) {
     where: { ...onDuty, isPrimary: true },
     orderBy: { createdAt: 'asc' },
   })
-  if (primaryOnDuty) return primaryOnDuty
+  if (primaryOnDuty && await hasRiderCapacity(primaryOnDuty.id)) return primaryOnDuty
 
   const anyOnDuty = await prisma.rider.findFirst({
     where: onDuty,
     orderBy: [{ createdAt: 'asc' }],
   })
-  if (anyOnDuty) return anyOnDuty
+  if (anyOnDuty && await hasRiderCapacity(anyOnDuty.id)) return anyOnDuty
 
   const available = {
     storeId,
@@ -38,12 +39,15 @@ export async function findAssignedRiderForStore(storeId: string) {
     },
     orderBy: { createdAt: 'asc' },
   })
-  if (primary) return primary
+  if (primary && await hasRiderCapacity(primary.id)) return primary
 
-  return prisma.rider.findFirst({
+  const local = await prisma.rider.findFirst({
     where: available,
     orderBy: [{ createdAt: 'asc' }],
   })
+  if (local && await hasRiderCapacity(local.id)) return local
+  const [network] = await listAvailableNetworkRiders()
+  return network ? prisma.rider.findUnique({ where: { id: network.id } }) : null
 }
 
 export async function notifyRider(input: {
@@ -76,7 +80,7 @@ export async function requireRiderForUser(userId: string) {
       'RIDER_REJECTED',
     )
   }
-  if (!rider.active || !rider.storeId) {
+  if (!rider.active) {
     throw new HttpError(403, 'Account inactive.', 'RIDER_INACTIVE')
   }
   return rider
@@ -92,6 +96,16 @@ export const riderOrderDetailInclude = {
   charges: true,
   store: true,
   rider: true,
+  paymentTransaction: {
+    select: {
+      id: true,
+      transactionId: true,
+      status: true,
+      method: true,
+      amount: true,
+      paidAt: true,
+    },
+  },
   customer: { select: { id: true, name: true, phone: true } },
   deliveryProofs: {
     select: {

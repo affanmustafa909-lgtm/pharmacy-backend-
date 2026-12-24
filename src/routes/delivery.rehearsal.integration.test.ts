@@ -4,6 +4,7 @@
  * Asserts status sync on customer tracking + admin snapshot.
  */
 import assert from 'node:assert/strict'
+import { deleteTestParcelHistory } from '../testSupport/parcelCleanup.js'
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import test, { after, before } from 'node:test'
@@ -161,6 +162,7 @@ before(async () => {
       role: 'CUSTOMER',
       passwordHash,
       phone: '+15554002222',
+      emailVerifiedAt: new Date(),
     },
   })
   createdUserIds.push(customerUser.id)
@@ -199,7 +201,7 @@ before(async () => {
         create: [
           {
             name: 'Rehearsal Med',
-            sku: `IT-REH-${suffix}`,
+            sku: `IT-REH-MED-${suffix}`,
             unitPrice: 40,
             quantity: 1,
             lineTotal: 40,
@@ -232,6 +234,7 @@ after(async () => {
     await prisma.orderActivity.deleteMany({ where: { orderId: { in: createdOrderIds } } })
     await prisma.orderItem.deleteMany({ where: { orderId: { in: createdOrderIds } } })
     await prisma.customerNotification.deleteMany({ where: { customerId: customerUser.id } })
+    await deleteTestParcelHistory(createdOrderIds)
     await prisma.order.deleteMany({ where: { id: { in: createdOrderIds } } })
   }
   if (createdRiderIds.length) {
@@ -277,9 +280,9 @@ test('Complete delivery rehearsal: Accept → Pickup → OTP → POD → COD wit
   // 2) Verify pharmacy handover barcode, then pickup
   const pickupCodeOk = await api('POST', `/rider/orders/${orderNumber}/verify-pickup`, {
     token: riderToken,
-    body: { code: orderNumber },
+    body: { code: orderNumber, itemQuantities: [{ sku: `IT-REH-MED-${suffix}`, actualQuantity: 1 }], condition: 'intact' },
   })
-  assert.equal(pickupCodeOk.status, 200)
+  assert.equal(pickupCodeOk.status, 200, JSON.stringify(pickupCodeOk.body))
   const picked = await api('POST', `/rider/orders/${orderNumber}/pickup`, {
     token: riderToken,
     body: {},

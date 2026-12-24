@@ -12,6 +12,7 @@ import {
   pickupContactSchema,
   resolveCheckoutCoords,
 } from '../services/deliveryAddress.js'
+import { validateAddressTextVsGps } from '../services/deliveryAddressConsistency.js'
 import { codPayload } from '../services/cod.js'
 import { getDeliveryOtpPublicStatus } from '../services/deliveryOtp.js'
 import { formatAppMoney, getActiveCurrencyConfig } from '../services/currency.js'
@@ -29,6 +30,7 @@ import {
 import { findNearbyStores } from '../services/nearbyStores.js'
 import { claimPaymentForCheckout, releasePaymentClaim } from '../services/payments.js'
 import { locationFreshness } from '../services/locationFreshness.js'
+import { marketplaceProgress } from '../services/marketplaceProgress.js'
 import { destinationCoordsFromAddressJson } from '../services/pickupVerify.js'
 
 const itemsSchema = z
@@ -72,6 +74,24 @@ const checkoutSchema = z.object({
 
 export const customerOrderRouter = Router()
 customerOrderRouter.use(requireAuth, requireRole('CUSTOMER'))
+customerOrderRouter.use(async (req, _res, next) => {
+  try {
+    const user = await prisma.user.findUnique({
+      where: { id: req.user!.id },
+      select: { emailVerifiedAt: true },
+    })
+    if (!user?.emailVerifiedAt) {
+      throw new HttpError(
+        403,
+        'Verify your email before using orders and checkout.',
+        'EMAIL_NOT_VERIFIED',
+      )
+    }
+    next()
+  } catch (error) {
+    next(error)
+  }
+})
 
 customerOrderRouter.post('/quote', async (req, res, next) => {
   try {
@@ -215,6 +235,17 @@ customerOrderRouter.post('/checkout', async (req, res, next) => {
           isDefault: Boolean(raw.isDefault),
         }),
       )
+      const consistency = validateAddressTextVsGps({
+        city: address.city,
+        area: address.area,
+        line: address.line,
+        lat: address.lat,
+        lng: address.lng,
+      })
+      if (!consistency.ok) {
+        throw new HttpError(400, consistency.reason, consistency.code)
+      }
+
       recipientName = address.recipientName
       recipientPhone = address.phone
       addressLine = address.line
@@ -265,8 +296,8 @@ customerOrderRouter.post('/checkout', async (req, res, next) => {
         recipientName: order.recipientName,
         recipientPhone: order.recipientPhone,
         addressLine: order.addressLine,
-        riderName: order.rider?.name ?? null,
-        riderPhone: order.rider?.phone ?? null,
+        riderName: null,
+        riderPhone: null,
       })),
     })
   } catch (error) {
@@ -545,8 +576,8 @@ customerOrderRouter.get('/:number/messages', async (req, res, next) => {
     const messages = await listOrderMessages(order.id)
     res.json({
       orderNumber: order.number,
-      riderName: order.rider?.name ?? null,
-      riderPhone: order.rider?.phone ?? null,
+      riderName: null,
+      riderPhone: null,
       messages,
     })
   } catch (error) {
@@ -560,7 +591,7 @@ customerOrderRouter.get('/:number/tracking', async (req, res, next) => {
     const order = await prisma.order.findFirst({
       where: { number: req.params.number, customerId: req.user!.id },
       include: {
-        rider: { include: { user: { select: { profilePhoto: true } } } },
+        rider: { select: { lastLat: true, lastLng: true, lastLocationAt: true } },
         store: { select: { id: true, name: true, mapLat: true, mapLng: true, address: true } },
         activities: {
           orderBy: { createdAt: 'asc' },
@@ -572,14 +603,29 @@ customerOrderRouter.get('/:number/tracking', async (req, res, next) => {
     })
     if (!order) throw new HttpError(404, 'Order not found')
 
-    const recordedAt = order.rider?.lastLocationAt ?? null
+    const liveRider = order.status === 'out_for_delivery' ? order.rider : null
+    const recordedAt = liveRider?.lastLocationAt ?? null
     const freshest = locationFreshness({
-      latitude: order.rider?.lastLat,
-      longitude: order.rider?.lastLng,
+      latitude: liveRider?.lastLat,
+      longitude: liveRider?.lastLng,
       recordedAt,
     })
+    const subOrders = order.checkoutGroupId ? await prisma.order.findMany({
+      where: { checkoutGroupId: order.checkoutGroupId, customerId: order.customerId },
+      select: { number: true, status: true, paymentStatus: true, total: true, store: { select: { id: true, name: true } } },
+      orderBy: [{ createdAt: 'asc' }, { number: 'asc' }],
+    }) : []
 
     res.json({
+      marketplace: order.checkoutGroupId ? {
+        checkoutGroupId: order.checkoutGroupId,
+        progress: marketplaceProgress(subOrders),
+        combinedTotal: Math.round(subOrders.reduce((sum, row) => sum + money(row.total), 0) * 100) / 100,
+        subOrders: subOrders.map((row) => ({
+          orderNumber: row.number, storeId: row.store.id, storeName: row.store.name,
+          status: row.status, paymentStatus: row.paymentStatus, total: money(row.total),
+        })),
+      } : null,
       orderNumber: order.number,
       status: order.status,
       deliveryType: order.deliveryType,
@@ -594,7 +640,7 @@ customerOrderRouter.get('/:number/tracking', async (req, res, next) => {
       activities: order.activities.map((row) => ({
         id: row.id,
         label: row.label,
-        detail: row.detail || '',
+        detail: '',
         at: row.createdAt.toISOString(),
       })),
       // Keep customer tracking in sync with rider Accept → Pickup → OTP → POD → COD.
@@ -607,13 +653,8 @@ customerOrderRouter.get('/:number/tracking', async (req, res, next) => {
       },
       rider: order.rider
         ? {
-            id: order.rider.id,
-            name: order.rider.name,
-            phone: order.rider.phone,
-            vehicle: order.rider.vehicle,
-            profilePhoto: order.rider.user?.profilePhoto || null,
-            latitude: freshest.hasCoords ? order.rider.lastLat : null,
-            longitude: freshest.hasCoords ? order.rider.lastLng : null,
+            latitude: freshest.hasCoords ? liveRider?.lastLat ?? null : null,
+            longitude: freshest.hasCoords ? liveRider?.lastLng ?? null : null,
             recordedAt: recordedAt?.toISOString() ?? null,
             stale: freshest.stale,
             freshness: freshest.freshness,
@@ -743,7 +784,8 @@ customerOrderRouter.get('/:number', async (req, res, next) => {
       },
     })
     if (!order) throw new HttpError(404, 'Order not found')
-    res.json(mapOrderDetail(order))
+    const detail = mapOrderDetail(order)
+    res.json({ ...detail, riderName: null, riderPhone: null, rider: null })
   } catch (error) {
     next(error)
   }

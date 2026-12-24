@@ -100,9 +100,15 @@ before(async () => {
       role: 'CUSTOMER',
       passwordHash,
       phone: '+15556001111',
+      emailVerifiedAt: new Date(),
     },
   })
   createdUserIds.push(customer.id)
+
+  const effectiveMapLat = store.mapLat ?? 33.6844
+  const effectiveMapLng = store.mapLng ?? 73.0479
+  const effectiveCity =
+    store.mapLat == null || store.mapLng == null ? 'Islamabad' : store.city || 'Islamabad'
 
   const address = await prisma.customerAddress.create({
     data: {
@@ -110,9 +116,9 @@ before(async () => {
       label: 'Home',
       line: '100 Checkout Test Road',
       street: 'Checkout Test Road',
-      city: store.city || 'Islamabad',
-      latitude: 33.69,
-      longitude: 73.05,
+      city: effectiveCity,
+      latitude: effectiveMapLat,
+      longitude: effectiveMapLng,
       isDefault: true,
     },
   })

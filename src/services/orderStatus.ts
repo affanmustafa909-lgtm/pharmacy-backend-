@@ -7,16 +7,25 @@ const DELIVERY_FLOW: OrderStatus[] = ['placed', 'preparing', 'out_for_delivery',
 export function allowedStatusesForDelivery(deliveryType: string): OrderStatus[] {
   return deliveryType === 'pickup'
     ? [...PICKUP_FLOW, 'cancelled']
-    : [...DELIVERY_FLOW, 'delivery_failed', 'cancelled']
+    : [...DELIVERY_FLOW, 'delivery_failed', 'returned_to_pharmacy', 'cancelled']
 }
 
 export function assertStatusTransition(deliveryType: string, from: OrderStatus, to: OrderStatus) {
   if (from === to) return
   if (to === 'cancelled') {
-    if (from === 'delivered' || from === 'collected' || from === 'cancelled' || from === 'delivery_failed') {
+    if (
+      from === 'delivered' ||
+      from === 'collected' ||
+      from === 'cancelled' ||
+      from === 'delivery_failed' ||
+      from === 'returned_to_pharmacy'
+    ) {
       throw new HttpError(400, 'This order cannot be cancelled')
     }
     return
+  }
+  if (to === 'returned_to_pharmacy') {
+    throw new HttpError(400, 'Use the pharmacy return confirmation workflow for returned orders')
   }
   if (to === 'delivery_failed') {
     if (deliveryType === 'pickup') {
